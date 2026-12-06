@@ -18,7 +18,7 @@ import java.util.Optional;
  * feature/03-api-security; this stage only defines the contract {@link GitLabPublisher} programs
  * against, so it can be unit-tested against a mock now.
  *
- * <p>Prompt Manager (V3, architecture §7) adds three new read-only calls, all served by the dedicated
+ * <p>Prompt Manager (V3, architecture §7) uses read-only calls, all served by the dedicated
  * {@code gitLabPromptRestClient} bean (separate token/timeouts from the write-scoped
  * {@code gitLabRestClient} used by {@link #postDiscussion} — PMR-15).
  */
@@ -67,8 +67,7 @@ public interface GitLabClient {
      * bounded at {@code maxBytes + 1} (PMR-17 — never buffers first and checks after).
      *
      * @return the file's content, decoded as UTF-8, or {@link Optional#empty()} on a bare 404 (the
-     *         project/ref must already have been proven reachable by a prior {@link #resolveCommitSha}
-     *         call for this to be interpreted as "file genuinely absent" rather than "no access")
+     *         project/ref must already have been proven reachable by commit or branch resolution for this to be interpreted as "file genuinely absent" rather than "no access")
      * @throws PromptSourceUnavailableException on any other non-2xx response or network failure
      * @throws PromptSourceInvalidException if the file exceeds {@code maxBytes}, is not valid UTF-8,
      *         contains a NUL byte, or is empty
@@ -81,6 +80,13 @@ public interface GitLabClient {
      * @throws PromptSourceUnavailableException on any non-2xx response (including 404)
      */
     String resolveDefaultBranch(String projectRef);
+
+    /**
+     * Pins the named branch to its commit SHA only if GitLab confirms it is still the default branch.
+     *
+     * @throws PromptSourceUnavailableException if the branch lookup or validation fails
+     */
+    String resolveDefaultBranchCommitSha(String projectRef, String branch);
 
     // ---- GitLab Webhook Diff Trigger (read-only, gitLabDiffRestClient, gateway.gitlab.diffToken) ----
 

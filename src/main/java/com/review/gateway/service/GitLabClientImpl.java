@@ -59,6 +59,7 @@ public class GitLabClientImpl implements GitLabClient {
     private static final Logger log = LoggerFactory.getLogger(GitLabClientImpl.class);
     private static final String DISCUSSIONS_PATH = "/projects/{projectId}/merge_requests/{mergeRequestIid}/discussions";
     private static final String MERGE_REQUEST_PATH = "/projects/{projectId}/merge_requests/{mergeRequestIid}";
+    private static final String BRANCH_PATH = "/projects/{projectRef}/repository/branches/{branch}";
     private static final String COMMITS_PATH = "/projects/{projectRef}/repository/commits/{ref}";
     private static final String RAW_FILE_PATH = "/projects/{projectRef}/repository/files/{filePath}/raw?ref={commitSha}";
     private static final String PROJECT_PATH = "/projects/{projectRef}";
@@ -257,18 +258,7 @@ public class GitLabClientImpl implements GitLabClient {
         }
     }
 
-    /**
-     * F-PM-06/PMR-25: {@code default_branch} is GitLab-repo-controlled (project-maintainer, not
-     * MR-author, but still external input), same class of value as the MR target-branch name PMR-25
-     * already required sanitization for. Sanitized here, once, at the single point this value first
-     * enters the process (grep-verified: {@code resolveDefaultBranch} is the only caller of the GitLab
-     * project-lookup endpoint) -- before it is ever persisted ({@code source_ref}), rendered into a
-     * {@code toString()}, or used to key the subsequent commit-SHA/file-fetch calls. Same {@link
-     * TextSanitizer} entry point section text uses, not a second implementation of the same stripping
-     * logic (Cc/Cf/Zl/Zp, length-capped) -- {@link TextSanitizer#sanitizePath} rather than {@link
-     * TextSanitizer#sanitizeSectionText} because a branch name, like a file path, has no legitimate
-     * newline.
-     */
+    /** Reject names that cannot be stored safely without changing the branch being read. */
     @Override
     public String resolveDefaultBranch(String projectRef) {
         try {
@@ -279,17 +269,36 @@ public class GitLabClientImpl implements GitLabClient {
             if (response == null || response.defaultBranch() == null || response.defaultBranch().isBlank()) {
                 throw new PromptSourceUnavailableException("GitLab project lookup returned no default_branch");
             }
-            String sanitized = textSanitizer.sanitizePath(response.defaultBranch(), MAX_DEFAULT_BRANCH_LENGTH);
-            if (sanitized == null) {
-                // Nothing publishable survived sanitization (e.g. a branch name made entirely of
-                // control/format characters) -- treat exactly like "no default_branch returned" above.
-                throw new PromptSourceUnavailableException(
-                        "GitLab project lookup returned a default_branch with no publishable content");
+            String branch = response.defaultBranch();
+            if (!branch.equals(textSanitizer.sanitizePath(branch, MAX_DEFAULT_BRANCH_LENGTH))) {
+                throw new PromptSourceUnavailableException("GitLab returned an invalid default branch name");
             }
-            return sanitized;
+            return branch;
         } catch (RestClientException failure) {
             log.warn("GitLab default-branch resolution failed: {}", failure.getClass().getSimpleName());
             throw new PromptSourceUnavailableException("Failed to resolve default branch for prompt source", failure);
+        }
+    }
+
+    @Override
+    public String resolveDefaultBranchCommitSha(String projectRef, String branch) {
+        try {
+            BranchResponse response = gitLabPromptRestClient.get()
+                    .uri(BRANCH_PATH, projectRef, branch)
+                    .retrieve()
+                    .body(BranchResponse.class);
+            if (response == null || !Boolean.TRUE.equals(response.defaultBranch()) || response.commit() == null) {
+                throw new PromptSourceUnavailableException("GitLab could not confirm the default branch");
+            }
+            String sha = normalizeCommitSha(response.commit().id());
+            if (sha == null) {
+                throw new PromptSourceUnavailableException("GitLab returned an invalid default branch commit");
+            }
+            return sha;
+        } catch (RestClientException failure) {
+            log.warn("GitLab default branch commit lookup failed: {}", failure.getClass().getSimpleName());
+            throw new PromptSourceUnavailableException("Failed to resolve default branch commit for prompt source",
+                    failure);
         }
     }
 
@@ -812,6 +821,10 @@ public class GitLabClientImpl implements GitLabClient {
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     private record CommitResponse(String id) {
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    private record BranchResponse(@JsonProperty("default") Boolean defaultBranch, CommitResponse commit) {
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)

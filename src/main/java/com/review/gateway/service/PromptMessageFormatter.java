@@ -14,6 +14,7 @@ import org.springframework.stereotype.Service;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * Claim-time (architecture §8): {@code review_prompt_sections} DB rows → {@code
@@ -36,15 +37,11 @@ public class PromptMessageFormatter {
     }
 
     /**
-     * @return {@code null} for {@link PromptBundleMode#NONE} (PMR-09/24: today's legacy behavior — the
-     *         Worker falls back to its own template {@code system:} block); never an empty list for that
-     *         case. For {@link PromptBundleMode#REPO}, always at least the two mandatory corporate
-     *         sections.
-     * @throws PromptSectionsMissingException if {@code mode == REPO} but either mandatory
-     *         {@code CORPORATE_*} row is missing from {@code sections} (PMR-09) — the caller must fail
-     *         the job, never dispatch it with an empty/partial system prompt.
+     * @return the stored system prompt, or {@code null} for {@link PromptBundleMode#NONE}.
+     * @throws PromptSectionsMissingException if the snapshot lacks a required section.
      */
-    public List<String> render(PromptBundleMode mode, List<ReviewPromptSection> sections, String backendMessageFormatRaw) {
+    public List<String> render(PromptBundleMode mode, List<ReviewPromptSection> sections,
+                               String backendMessageFormatRaw) {
         if (mode == PromptBundleMode.NONE) {
             return null;
         }
@@ -70,7 +67,8 @@ public class PromptMessageFormatter {
 
         ReviewPromptSection corporateBase = byKind.get(PromptSectionKind.CORPORATE_BASE);
         ReviewPromptSection corporateRules = byKind.get(PromptSectionKind.CORPORATE_REVIEW_RULES);
-        if (corporateBase == null || corporateRules == null) {
+        if (!isPresent(corporateBase) || (!isPresent(corporateRules)
+                && !hasAbsentBundleRules(corporateBase, corporateRules))) {
             throw new PromptSectionsMissingException(
                     "prompt_bundle_mode=REPO but mandatory CORPORATE_* review_prompt_sections rows are missing");
         }
@@ -81,7 +79,9 @@ public class PromptMessageFormatter {
 
         List<String> pieces = new java.util.ArrayList<>();
         pieces.add(corporateBase.getContent());
-        pieces.add(corporateRules.getContent());
+        if (isPresent(corporateRules)) {
+            pieces.add(corporateRules.getContent());
+        }
         if (hasProjectContent) {
             pieces.add(PromptAssembler.PREAMBLE);
         }
@@ -101,6 +101,15 @@ public class PromptMessageFormatter {
             return List.of(String.join(separator, pieces));
         }
         return List.copyOf(pieces);
+    }
+
+    private boolean hasAbsentBundleRules(ReviewPromptSection base, ReviewPromptSection rules) {
+        return rules != null && rules.getStatus() == PromptSectionStatus.ABSENT
+                && PromptSourceResolver.BUNDLE_SYSTEM_PATH.equals(base.getSourcePath())
+                && PromptSourceResolver.BUNDLE_RULES_PATH.equals(rules.getSourcePath())
+                && Objects.equals(base.getSourceProject(), rules.getSourceProject())
+                && Objects.equals(base.getSourceRef(), rules.getSourceRef())
+                && Objects.equals(base.getSourceCommit(), rules.getSourceCommit());
     }
 
     /**

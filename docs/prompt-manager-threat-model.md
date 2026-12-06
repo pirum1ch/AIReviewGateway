@@ -269,3 +269,35 @@ Testable assertions for the backend developer; AppSec re-verifies each in the SA
 ---
 
 Relevant files for the developer picking this up: `docs/threat-model.md`, `docs/worker-threat-model.md`, `docs/security/feature-diff-chunking-sast-report.md` (F-DC-01/02/06/07 are the direct precedents for PMT-13/19/17), `src/main/java/com/review/gateway/service/ChunkContextRenderer.java` (the sanitizer to generalize), `src/main/java/com/review/gateway/config/RestClientConfig.java` and `src/main/java/com/review/gateway/config/GatewayProperties.java` (SR-15 startup-validation pattern to copy), `src/main/java/com/review/gateway/dto/JobPayload.java` + `worker/src/main/java/com/review/worker/gateway/dto/JobPayload.java` (masked `toString()` that must be updated), `worker/src/main/java/com/review/worker/prompt/PromptTemplateService.java` (PMR-23/24), and `src/main/java/com/review/gateway/service/ReviewService.java:119-150` (where resolution must slot in, before `diffChunker.split`).
+
+---
+
+## Addendum for project-owned Prompt Manager bundles
+
+### Assets and trust boundaries
+
+The Gateway reads prompt text from GitLab using its separate read-only credential. A review request supplies the reviewed project identity. The Gateway resolves that project's default branch to one commit. A valid `.airg-prompts/system.md` selects that project's bundle, and each companion read uses the same commit. A 404 on the system file selects the existing resolution path, with mandatory corporate defaults and the existing optional project sections. The Gateway validates, sanitizes, and snapshots the selected content in PostgreSQL before a Worker receives system messages. The Worker has no prompt credential or GitLab lookup path.
+
+The protected assets are review integrity, availability of review creation, repository contents and credentials, and the audit record used to reconstruct prompt selection. The new trust decision grants people who can land changes on a project's default branch authority over that project's base prompt and review rules. Deployment should protect the default branch and require trusted approval for changes to `.airg-prompts/`. A source notice preserves transparency about the origin. Repository content still acts as model instructions and requires the same care as other system prompt text.
+
+### STRIDE assessment
+
+| Threat | Likelihood and impact | Required control |
+|---|---|---|
+| PMT-26, tampering and elevation of privilege | A default-branch writer can change the model's review instructions for that project. The likelihood depends on GitLab branch controls. The impact on review integrity is high. | Require trusted review of prompt file edits at rollout. Store a Gateway-owned source notice alongside each repository-sourced base or review-rules section, so claim, retry, and audit agree on the rendered instructions. Retain the existing treatment of architecture and code rules as project context. |
+| PMT-27, spoofing and cross-project disclosure | A caller-controlled ref, source project, or path could cause the credential to read another repository or a branch the caller controls. Low likelihood with fixed inputs. Potential impact is high. | Use only the reviewed project, fixed bundle paths, and its GitLab-resolved default-branch SHA. Keep operator overrides confined to the existing fallback path. Preserve existing authentication, coarse resolution errors, and the narrowly scoped read-only credential. |
+| PMT-28, denial of service | An invalid required file can prevent new reviews for one project. Slow GitLab responses can consume shared resolution permits. Medium likelihood and impact. | Apply existing per-file byte limits, UTF-8 and text validation, aggregate token budget, deadlines, and permit limits. Surface required-source failures. Apply the existing optional-section error policy to companion files. |
+| PMT-29, tampering with claim or retry | Refetching content at claim time or treating missing mandatory snapshots as expected absence could silently change review behavior. Low likelihood and high impact. | Render from immutable snapshots. Persist deliberate omission of repository review rules as `ABSENT` with provenance. Require a present base and the expected rules snapshot. Only accept an absent rules snapshot for the selected repository bundle. |
+| PMT-30, repudiation or disclosure through diagnostics | Mixed or misleading provenance makes an incident hard to reconstruct. Logging prompt contents exposes repository material. Medium likelihood and impact. | Record exact source provenance and the rendered content hash in the snapshot. Record one override event listing selected section kinds. Keep prompt bodies and credentials out of logs, event details, and public errors. |
+
+### AppSec verification
+
+- **PMR-31.** Add the Gateway-owned source notice during assembly, before measuring and storing the rendered section. Keep each notice within that section's message slot in both `MULTI` and `SINGLE`. Verify that fallback snapshots render as before, including when a configured corporate source coincides with the reviewed project.
+- **PMR-32.** Read all selected bundle files through one resolved default-branch SHA. Verify that an MR ref and an operator's pinned fallback source cannot affect those reads.
+- **PMR-33.** Only a 404 for the reviewed project's `system.md` selects fallback. Verify a selected repository bundle never reads corporate defaults, including when a companion is omitted or optional content is skipped after an error.
+- **PMR-34.** Verify that override event storage succeeds with the database event vocabulary, records only selected section kinds, and participates in the review creation transaction.
+- **PMR-35.** Reuse the reviewed default-branch SHA on fallback for legacy sections that use that same source. Keep per-call deadlines and the resolution permit across both paths.
+- **PMR-36.** Verify fixed paths and unchanged input sanitization, size limits, token accounting, and credential scope.
+- **PMR-37.** Verify claim-time handling of a deliberate repository rules omission, a missing or invalid required snapshot, and legacy snapshots. Confirm that GitLab changes after review creation cannot alter a claimed or retried prompt.
+
+The existing Semgrep, secret-scan, dependency-scan, and Maven verification jobs cover this change. The release gate also requires manual review of source selection and deployed default-branch protections. The residual risk is project-scoped review integrity where trusted default-branch maintainers can replace the system instructions.

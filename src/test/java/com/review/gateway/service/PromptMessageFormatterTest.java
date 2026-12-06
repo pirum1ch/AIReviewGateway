@@ -96,6 +96,29 @@ class PromptMessageFormatterTest {
         assertThat(formatter.render(PromptBundleMode.REPO, corporateOnly, null)).isNotNull();
     }
 
+    @Test
+    void absentReviewRulesRequireMatchingRepositoryBundleProvenance() {
+        PromptMessageFormatter formatter = newFormatter(new GatewayProperties());
+        var base = new ReviewPromptSection(1L, 0, PromptSectionKind.CORPORATE_BASE,
+                PromptSectionStatus.PRESENT, "stored project instructions", "1042",
+                ".airg-prompts/system.md", "main", "sha1", "hash", 5);
+        var absent = new ReviewPromptSection(1L, 1, PromptSectionKind.CORPORATE_REVIEW_RULES,
+                PromptSectionStatus.ABSENT, "", "1042", ".airg-prompts/review-rules.md",
+                "main", "sha1", "hash", 0);
+        var wrongCommit = new ReviewPromptSection(1L, 1, PromptSectionKind.CORPORATE_REVIEW_RULES,
+                PromptSectionStatus.ABSENT, "", "1042", ".airg-prompts/review-rules.md",
+                "main", "sha2", "hash", 0);
+
+        assertThat(formatter.render(PromptBundleMode.REPO, List.of(base, absent), "MULTI"))
+                .containsExactly("stored project instructions");
+        assertThat(formatter.render(PromptBundleMode.REPO, List.of(base, absent), "SINGLE"))
+                .containsExactly("stored project instructions");
+        assertThatThrownBy(() -> formatter.render(PromptBundleMode.REPO, List.of(base, wrongCommit), null))
+                .isInstanceOf(PromptSectionsMissingException.class);
+        assertThatThrownBy(() -> formatter.render(PromptBundleMode.REPO, List.of(base), null))
+                .isInstanceOf(PromptSectionsMissingException.class);
+    }
+
     // ---- PMR-22: MULTI gives N ChatMessage-equivalent strings, SINGLE gives one ----
 
     @Test

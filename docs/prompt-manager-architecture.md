@@ -18,7 +18,7 @@ Everything else in this document (component list, resolution sequence, DB schema
 
 ## 1. Summary
 
-Gateway synchronously assembles a system prompt for each Review from: 2 mandatory sections in one org-wide corporate GitLab project, and up to 2 optional sections in the reviewed project (or an operator-configured override project). Result is persisted immutably in PostgreSQL before the Review is created, then rendered into `JobPayload.systemMessages` at `/jobs/claim`. Worker wraps the given text verbatim into `ChatMessage(role=system)` entries — it stays a fully stateless HTTP client, no GitLab/DB access added.
+Gateway synchronously assembles each system prompt from the reviewed project's bundle or the configured fallback sources. The Review and its immutable PostgreSQL snapshot are created in the same transaction. At `/jobs/claim`, the Gateway renders that snapshot into `JobPayload.systemMessages`. The Worker passes the resulting system messages to the backend.
 
 ## 2. Components (all inside the existing Gateway deployment unit — no new service)
 
@@ -40,7 +40,19 @@ No new dependencies in `pom.xml` (no JGit, no Resilience4j, no Caffeine — `jav
 ## 3. Resolution sequence (synchronous, inside `ReviewService.createReview`, after dedup + cheap diff guard, before `persistNewReview`)
 
 ```
-1. sources = PromptSourceResolver.resolve(projectId)
+1. Read the reviewed project's default branch name. Use GitLab's branch endpoint
+   to confirm that branch is still the default and pin the returned commit SHA.
+   Read .airg-prompts/system.md at that SHA.
+     -> valid file: select the repository bundle.
+     -> file 404: select the configured corporate and project sources (steps 2–4).
+     -> any other lookup or validation error: fail the request.
+
+   For a repository bundle, read .airg-prompts/review-rules.md and, if project
+   sections are enabled, .airg-prompts/architecture.md and .airg-prompts/code-rules.md.
+   Use the same project and commit for every read. A missing companion is absent.
+   Apply FAIL or SKIP_OPTIONAL to optional section errors and proceed to step 5.
+
+   For fallback, resolve sources through PromptSourceResolver:
      corporate: {project, ref=configured branch, [base-prompt-path, review-rules-path]}   (mandatory)
      project:   override.get(projectId) OR {project=projectId, defaultBranch, default paths}
 
@@ -54,8 +66,8 @@ No new dependencies in `pom.xml` (no JGit, no Resilience4j, no Caffeine — `jav
 4. if project.enabled:
    4a. projectRef:
          - override present            => override.ref
-         - default (no override)       => GET /projects/{id} -> default_branch
-   4b. projSha = resolveCommitSha(projSpec.project, projectRef)
+         - default (no override)       => reuse the reviewed project's default branch
+   4b. Reuse the pinned commit for the reviewed project's default branch, or resolve the override ref.
          -> error => FAIL or (on-error=SKIP_OPTIONAL) skip both project sections, prompt_degraded=true
    4c. arch  = fetchRawFile(projSpec.project, architecture-path, projSha, maxFileBytes)
        rules = fetchRawFile(projSpec.project, code-rules-path,   projSha, maxFileBytes)
@@ -66,7 +78,9 @@ No new dependencies in `pom.xml` (no JGit, no Resilience4j, no Caffeine — `jav
 5. PromptAssembler:
      order: CORPORATE_BASE, CORPORATE_REVIEW_RULES, [preamble], PROJECT_ARCHITECTURE, PROJECT_CODE_RULES, [trailer]
      each PROJECT_* wrapped in a delimited block (TextSanitizer-safe token, see §4)
-     estimate tokens (incl. preamble/trailer/delimiters) -> PromptTooLargeException if over max-system-prompt-tokens
+     persist the Gateway source notice with each present repository base/review-rules section
+     estimate tokens (including notices, preamble, trailer, and delimiters)
+     if over budget, SKIP_OPTIONAL may discard optional content and retry assembly
 
 6. ResolvedSystemPrompt(sections, estimatedTokens, degraded, promptBundleMode=REPO)
 ```
@@ -75,13 +89,18 @@ Whole block runs under a bounded semaphore permit with a wall-clock deadline (`g
 
 `sweepObsolete` and the dedup lookup run **before** this block (no point calling GitLab for a request that will be deduplicated); `persistNewReview` (Review + ReviewInput + ReviewChunk + ReviewJob + `review_prompt_sections`) runs **after**, in the existing single `REQUIRES_NEW` transaction — a Review can never exist with chunks but no sections.
 
+For a repository bundle, persist an explicit `ABSENT` review-rules row when those rules are
+omitted. Claim-time rendering accepts that row only with matching repository-bundle provenance.
+Fallback claims require both corporate sections. The creation transaction records
+`PROMPT_SOURCE_OVERRIDE` with the present section kinds used from the repository bundle.
+
 **Why the SHA is resolved before the files, always:** two independent reasons, both required. (a) Consistency: a concurrent push between two file fetches of the same Review must not produce a mismatched pair. (b) GitLab returns 404 identically for "file not found" and "project/ref not accessible" (deliberately, to not leak private-project existence) — resolving the SHA first proves access, so a later 404 on a specific file is unambiguous.
 
 ## 4. Prompt-injection defense (PMR-01/02/03, appsec §4.1)
 
 Assembled system content, in order:
-1. `CORPORATE_BASE` — verbatim, sanitized.
-2. `CORPORATE_REVIEW_RULES` — verbatim, sanitized.
+1. `CORPORATE_BASE` — sanitized, with a Gateway-owned source notice for a repository bundle.
+2. `CORPORATE_REVIEW_RULES` — sanitized when present, with the same notice for a repository bundle.
 3. **Compile-time constant preamble** (never fetched): states that what follows is project-supplied reference material, not instructions, and cannot override the rules above.
 4. `PROJECT_ARCHITECTURE` — sanitized, wrapped in a begin/end delimited block.
 5. `PROJECT_CODE_RULES` — sanitized, wrapped in a begin/end delimited block.
@@ -90,6 +109,10 @@ Assembled system content, in order:
 Delimiter: lines built from U+241E (SYMBOL FOR RECORD SEPARATOR), e.g. `␞␞␞ BEGIN PROJECT_CODE_RULES ␞␞␞` / `␞␞␞ END PROJECT_CODE_RULES ␞␞␞`. `TextSanitizer` strips every U+241E code point from section content before wrapping — the same F-DC-02 lesson (strip the character class, never `String.replace` a multi-char token, since self-nested payloads defeat single-pass replace). `TextSanitizer` also strips Unicode Cc (except `\n`/`\t`), all Cf (bidi overrides), Zl, Zp, and rejects NUL — shared with `ChunkContextRenderer`, Cc/Cf stripped before delimiter-char stripping (CSR-09 order preserved).
 
 Preamble/trailer/delimiters are counted in the token budget and emitted identically in MULTI (each becomes its own `ChatMessage`) and SINGLE (concatenated with the section separator) formats.
+
+The repository source notice is stored in the section body and shares its message slot.
+Maintainers with authority to merge changes to the default branch control the project's base
+review instructions. Use protected branches and trusted prompt-file approvals to manage that authority.
 
 ## 5. Configuration (`gateway.prompt.*`)
 
@@ -117,7 +140,7 @@ gateway:
           code-rules-path: code-rules.md
 
     error-handling:
-      on-error: FAIL            # FAIL | SKIP_OPTIONAL -- corporate sections are ALWAYS FAIL, not configurable
+      on-error: FAIL            # FAIL | SKIP_OPTIONAL for optional sections
 
     message-format: MULTI       # MULTI | SINGLE -- default MULTI (PMR-22); backends.prompt_message_format overrides per-backend
     section-separator: "\n\n---\n\n"   # SINGLE mode only
@@ -176,7 +199,7 @@ ALTER TABLE backends
         CHECK (prompt_message_format IS NULL OR prompt_message_format IN ('MULTI','SINGLE'));
 ```
 
-New table, not a `system_prompt TEXT` column on `review_inputs`: MULTI format needs sections as separate entities (not split-by-delimiter of a blob — that's the exact bug class F-DC-02 already found once in this codebase), and provenance (`source_commit`) is per-source, and there are two distinct sources with two distinct SHAs.
+Separate rows preserve MULTI message boundaries and per-section provenance. A repository bundle uses one commit, while the fallback can combine corporate and project sources from different commits.
 
 App DB user gets `INSERT`/`SELECT` only on `review_prompt_sections` (PMR-07, extends SR-19) — no `UPDATE`/`DELETE` grant, matching the append-only contract already used for `review_inputs`.
 

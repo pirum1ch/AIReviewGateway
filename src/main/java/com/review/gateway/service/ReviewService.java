@@ -451,6 +451,16 @@ public class ReviewService {
             eventService.record(saved.getId(), EventType.PROMPT_SECTION_MISSING, null, null,
                     "kind=" + missingKind);
         }
+        // PMR-34: at least one CORPORATE_* section was sourced from the reviewed project itself
+        // (in-repo override hit). Emit a single PROMPT_SOURCE_OVERRIDE event listing the overridden
+        // kinds so forensic replay can determine which corporate sections ran under a project-supplied
+        // rulebook without requiring a cross-join against env config.
+        if (!promptResolution.inRepoOverriddenKinds().isEmpty()) {
+            String kindsJson = "{\"overriddenKinds\":" + promptResolution.inRepoOverriddenKinds().stream()
+                    .map(k -> "\"" + k.name() + "\"")
+                    .collect(java.util.stream.Collectors.joining(",", "[", "]")) + "}";
+            eventService.record(saved.getId(), EventType.PROMPT_SOURCE_OVERRIDE, null, null, kindsJson);
+        }
 
         return saved;
     }

@@ -50,6 +50,8 @@ class PromptManagerTest {
         properties.getPrompt().setTotalTimeout(Duration.ofSeconds(20));
 
         gitLabClient = Mockito.mock(GitLabClient.class);
+        when(gitLabClient.resolveDefaultBranch("1042")).thenReturn("main");
+        when(gitLabClient.resolveDefaultBranchCommitSha("1042", "main")).thenReturn("projsha");
         manager = new PromptManager(properties, gitLabClient, new PromptSourceResolver(properties),
                 new PromptAssembler(properties, new DiffSizeValidator(properties)), new TextSanitizer());
     }
@@ -99,7 +101,7 @@ class PromptManagerTest {
         when(gitLabClient.fetchRawFile("platform/ai-review-prompts", "prompts/rules.md", "corpsha", 262144))
                 .thenReturn(Optional.of("corporate rules content"));
         when(gitLabClient.resolveDefaultBranch("1042")).thenReturn("main");
-        when(gitLabClient.resolveCommitSha("1042", "main")).thenReturn("projsha");
+        when(gitLabClient.resolveDefaultBranchCommitSha("1042", "main")).thenReturn("projsha");
         when(gitLabClient.fetchRawFile("1042", ".ai-review/architecture.md", "projsha", 262144))
                 .thenReturn(Optional.of("project architecture doc"));
         when(gitLabClient.fetchRawFile("1042", ".ai-review/code-rules.md", "projsha", 262144))
@@ -111,6 +113,74 @@ class PromptManagerTest {
         assertThat(result.sections()).hasSize(4);
         assertThat(result.degraded()).isFalse();
         assertThat(result.explicitPathsMissing()).isEmpty();
+    }
+
+    @Test
+    void repositoryBundleUsesOneCommitAndSkipsConfiguredSources() {
+        var override = new GatewayProperties.Prompt.Project.Override();
+        override.setProject("operator/repo");
+        properties.getPrompt().getProject().getOverrides().put("1042", override);
+        for (String file : List.of("system.md", "review-rules.md", "architecture.md", "code-rules.md")) {
+            when(gitLabClient.fetchRawFile("1042", ".airg-prompts/" + file, "projsha", 262144))
+                    .thenReturn(Optional.of("content of " + file));
+        }
+
+        PromptManager.PromptResolution result = manager.resolve(1042L);
+
+        assertThat(result.sections()).hasSize(4).allSatisfy(section -> {
+            assertThat(section.status()).isEqualTo(PromptSectionStatus.PRESENT);
+            assertThat(section.sourceProject()).isEqualTo("1042");
+            assertThat(section.sourceCommit()).isEqualTo("projsha");
+        });
+        String stored = result.sections().getFirst().content();
+        assertThat(stored).isEqualTo(PromptAssembler.REVIEWED_PROJECT_OVERRIDE_PREAMBLE + "\ncontent of system.md");
+        assertThat(result.sections().getFirst().estimatedTokens())
+                .isEqualTo(new DiffSizeValidator(properties).estimateTokens(stored));
+        assertThat(result.inRepoOverriddenKinds()).containsExactly(PromptSectionKind.values());
+        verify(gitLabClient).resolveDefaultBranch("1042");
+        verify(gitLabClient).resolveDefaultBranchCommitSha("1042", "main");
+        verify(gitLabClient, never()).resolveCommitSha(eq("platform/ai-review-prompts"), any());
+        verify(gitLabClient, never()).resolveDefaultBranch("operator/repo");
+    }
+
+    @Test
+    void invalidRepositorySystemNeverFallsBackEvenWithSkipOptional() {
+        properties.getPrompt().getErrorHandling().setOnError("SKIP_OPTIONAL");
+        when(gitLabClient.fetchRawFile("1042", ".airg-prompts/system.md", "projsha", 262144))
+                .thenReturn(Optional.of(" \u202E "));
+
+        assertThatThrownBy(() -> manager.resolve(1042L)).isInstanceOf(PromptSourceInvalidException.class);
+        verify(gitLabClient, never()).resolveCommitSha(eq("platform/ai-review-prompts"), any());
+    }
+
+    @Test
+    void unavailableRepositorySystemNeverFallsBackEvenWithSkipOptional() {
+        properties.getPrompt().getErrorHandling().setOnError("SKIP_OPTIONAL");
+        when(gitLabClient.fetchRawFile("1042", ".airg-prompts/system.md", "projsha", 262144))
+                .thenThrow(new PromptSourceUnavailableException("GitLab check failed"));
+
+        assertThatThrownBy(() -> manager.resolve(1042L)).isInstanceOf(PromptSourceUnavailableException.class);
+        verify(gitLabClient, never()).resolveCommitSha(eq("platform/ai-review-prompts"), any());
+    }
+
+    @Test
+    void oversizedOptionalBundleRulesDegradeToSystemOnly() {
+        properties.getPrompt().getErrorHandling().setOnError("SKIP_OPTIONAL");
+        properties.getPrompt().getLimits().setMaxSystemPromptTokens(100);
+        properties.getPrompt().getProject().setEnabled(false);
+        when(gitLabClient.fetchRawFile("1042", ".airg-prompts/system.md", "projsha", 262144))
+                .thenReturn(Optional.of("repository base"));
+        when(gitLabClient.fetchRawFile("1042", ".airg-prompts/review-rules.md", "projsha", 262144))
+                .thenReturn(Optional.of("rule ".repeat(1000)));
+
+        PromptManager.PromptResolution result = manager.resolve(1042L);
+
+        assertThat(result.degraded()).isTrue();
+        assertThat(result.sections()).extracting(PromptAssembler.AssembledSection::status)
+                .containsExactly(PromptSectionStatus.PRESENT, PromptSectionStatus.ABSENT);
+        assertThat(result.inRepoOverriddenKinds()).containsExactly(PromptSectionKind.CORPORATE_BASE);
+        verify(gitLabClient, never()).fetchRawFile(eq("1042"), eq(".airg-prompts/architecture.md"), any(), anyInt());
+        verify(gitLabClient, never()).resolveCommitSha(eq("platform/ai-review-prompts"), any());
     }
 
     // ---- PMR-11: explicit override path 404 vs default path 404 ----
@@ -131,17 +201,17 @@ class PromptManagerTest {
                 .thenReturn(Optional.of("corporate base"));
         when(gitLabClient.fetchRawFile("platform/ai-review-prompts", "prompts/rules.md", "corpsha", 262144))
                 .thenReturn(Optional.of("corporate rules"));
-        when(gitLabClient.resolveCommitSha("1042", "main")).thenReturn("projsha");
-        when(gitLabClient.fetchRawFile("1042", "typo-architecture.md", "projsha", 262144))
+        when(gitLabClient.resolveCommitSha("1042", "main")).thenReturn("explicitsha");
+        when(gitLabClient.fetchRawFile("1042", "typo-architecture.md", "explicitsha", 262144))
                 .thenReturn(Optional.empty());
-        when(gitLabClient.fetchRawFile("1042", "code-rules.md", "projsha", 262144))
+        when(gitLabClient.fetchRawFile("1042", "code-rules.md", "explicitsha", 262144))
                 .thenReturn(Optional.of("code rules content"));
 
         PromptManager.PromptResolution result = manager.resolve(1042L);
 
         assertThat(result.explicitPathsMissing()).containsExactly(PromptSectionKind.PROJECT_ARCHITECTURE);
-        // resolveDefaultBranch is never called: this override pinned an explicit ref.
-        verify(gitLabClient, never()).resolveDefaultBranch(any());
+        // The default branch is resolved once for the repository probes. The override uses its pinned ref.
+        verify(gitLabClient).resolveDefaultBranch("1042");
         var archSection = result.sections().stream()
                 .filter(s -> s.kind() == PromptSectionKind.PROJECT_ARCHITECTURE).findFirst().orElseThrow();
         assertThat(archSection.status()).isEqualTo(PromptSectionStatus.ABSENT);
@@ -156,7 +226,7 @@ class PromptManagerTest {
         when(gitLabClient.fetchRawFile("platform/ai-review-prompts", "prompts/rules.md", "corpsha", 262144))
                 .thenReturn(Optional.of("corporate rules"));
         when(gitLabClient.resolveDefaultBranch("1042")).thenReturn("main");
-        when(gitLabClient.resolveCommitSha("1042", "main")).thenReturn("projsha");
+        when(gitLabClient.resolveDefaultBranchCommitSha("1042", "main")).thenReturn("projsha");
         when(gitLabClient.fetchRawFile("1042", ".ai-review/architecture.md", "projsha", 262144))
                 .thenReturn(Optional.empty());
         when(gitLabClient.fetchRawFile("1042", ".ai-review/code-rules.md", "projsha", 262144))
@@ -191,7 +261,7 @@ class PromptManagerTest {
                 .thenReturn(Optional.of("corporate base"));
         when(gitLabClient.fetchRawFile("platform/ai-review-prompts", "prompts/rules.md", "corpsha", 262144))
                 .thenReturn(Optional.of("corporate rules"));
-        when(gitLabClient.resolveDefaultBranch("1042")).thenThrow(new PromptSourceUnavailableException("down"));
+        when(gitLabClient.fetchRawFile("1042", ".ai-review/architecture.md", "projsha", 262144)).thenThrow(new PromptSourceUnavailableException("down"));
 
         PromptManager.PromptResolution result = manager.resolve(1042L);
 
@@ -219,7 +289,7 @@ class PromptManagerTest {
         when(gitLabClient.fetchRawFile("platform/ai-review-prompts", "prompts/rules.md", "corpsha", 262144))
                 .thenReturn(Optional.of("corporate rules"));
         when(gitLabClient.resolveDefaultBranch("1042")).thenReturn("main");
-        when(gitLabClient.resolveCommitSha("1042", "main")).thenReturn("projsha");
+        when(gitLabClient.resolveDefaultBranchCommitSha("1042", "main")).thenReturn("projsha");
         when(gitLabClient.fetchRawFile("1042", ".ai-review/architecture.md", "projsha", 262144))
                 .thenThrow(new PromptSourceInvalidException("Prompt source file exceeds max-file-bytes"));
 
@@ -240,7 +310,7 @@ class PromptManagerTest {
         when(gitLabClient.fetchRawFile("platform/ai-review-prompts", "prompts/rules.md", "corpsha", 262144))
                 .thenReturn(Optional.of("corporate rules"));
         when(gitLabClient.resolveDefaultBranch("1042")).thenReturn("main");
-        when(gitLabClient.resolveCommitSha("1042", "main")).thenReturn("projsha");
+        when(gitLabClient.resolveDefaultBranchCommitSha("1042", "main")).thenReturn("projsha");
         when(gitLabClient.fetchRawFile("1042", ".ai-review/architecture.md", "projsha", 262144))
                 .thenThrow(new PromptSourceInvalidException("Prompt source file contains a NUL byte"));
 
@@ -282,7 +352,7 @@ class PromptManagerTest {
         when(gitLabClient.fetchRawFile("platform/ai-review-prompts", "prompts/rules.md", "corpsha", 262144))
                 .thenReturn(Optional.of("corporate rules"));
         when(gitLabClient.resolveDefaultBranch("1042")).thenReturn("main");
-        when(gitLabClient.resolveCommitSha("1042", "main")).thenReturn("projsha");
+        when(gitLabClient.resolveDefaultBranchCommitSha("1042", "main")).thenReturn("projsha");
         when(gitLabClient.fetchRawFile("1042", ".ai-review/architecture.md", "projsha", 262144))
                 .thenReturn(Optional.of("x".repeat(500))); // comfortably over max-file-bytes-independent token cap
         when(gitLabClient.fetchRawFile("1042", ".ai-review/code-rules.md", "projsha", 262144))
@@ -307,7 +377,7 @@ class PromptManagerTest {
         when(gitLabClient.fetchRawFile("platform/ai-review-prompts", "prompts/rules.md", "corpsha", 262144))
                 .thenReturn(Optional.of("corporate rules"));
         when(gitLabClient.resolveDefaultBranch("1042")).thenReturn("main");
-        when(gitLabClient.resolveCommitSha("1042", "main")).thenReturn("projsha");
+        when(gitLabClient.resolveDefaultBranchCommitSha("1042", "main")).thenReturn("projsha");
         when(gitLabClient.fetchRawFile("1042", ".ai-review/architecture.md", "projsha", 262144))
                 .thenReturn(Optional.of("x".repeat(500)));
         when(gitLabClient.fetchRawFile("1042", ".ai-review/code-rules.md", "projsha", 262144))
@@ -352,7 +422,7 @@ class PromptManagerTest {
         when(gitLabClient.fetchRawFile("platform/ai-review-prompts", "prompts/rules.md", "corpsha", 262144))
                 .thenReturn(Optional.of("corporate rules"));
         when(gitLabClient.resolveDefaultBranch("1042")).thenReturn("main");
-        when(gitLabClient.resolveCommitSha("1042", "main")).thenReturn("projsha");
+        when(gitLabClient.resolveDefaultBranchCommitSha("1042", "main")).thenReturn("projsha");
         when(gitLabClient.fetchRawFile("1042", ".ai-review/architecture.md", "projsha", 262144))
                 .thenReturn(Optional.of("small"));
         when(gitLabClient.fetchRawFile("1042", ".ai-review/code-rules.md", "projsha", 262144))
@@ -374,7 +444,7 @@ class PromptManagerTest {
                 new PromptAssembler(properties, new DiffSizeValidator(properties)), new TextSanitizer());
         CountDownLatch releaseLatch = new CountDownLatch(1);
         CountDownLatch enteredLatch = new CountDownLatch(1);
-        when(gitLabClient.resolveCommitSha(any(), any())).thenAnswer(invocation -> {
+        when(gitLabClient.resolveDefaultBranchCommitSha(any(), any())).thenAnswer(invocation -> {
             enteredLatch.countDown();
             releaseLatch.await(5, TimeUnit.SECONDS);
             return "sha1";

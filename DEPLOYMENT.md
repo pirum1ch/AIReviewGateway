@@ -217,13 +217,25 @@ To opt in, set `PROMPT_MANAGER_ENABLED=true` and provision:
   only for presence (not the 32-character floor), for the same reason — it is GitLab's own fixed token
   format, not an operator-chosen secret.
 - `PROMPT_CORPORATE_PROJECT` — the numeric id or `group/project` path of the corporate prompt repo
-  (mandatory once enabled; `gateway.prompt.corporate.project` has no default and startup fails without
-  it). `PROMPT_CORPORATE_REF` (default `main`), `PROMPT_CORPORATE_BASE_PROMPT_PATH` (default
+  (required at startup when enabled, and read when the project has no `.airg-prompts/system.md`).
+  `PROMPT_CORPORATE_REF` (default `main`), `PROMPT_CORPORATE_BASE_PROMPT_PATH` (default
   `prompts/base-system-prompt.md`) and `PROMPT_CORPORATE_REVIEW_RULES_PATH` (default
   `prompts/review-rules.md`) are optional overrides of the corporate source paths.
-- `PROMPT_ON_ERROR` (default `FAIL`) — set to `SKIP_OPTIONAL` to let an unusable/oversized *optional*
-  `PROJECT_*` section degrade the Review rather than block `POST /reviews`; corporate sections are
-  always `FAIL`, not configurable.
+- `PROMPT_ON_ERROR` (default `FAIL`) — set to `SKIP_OPTIONAL` to allow a Review to proceed
+  after an error in optional sections, including repository-bundle review rules. The selected
+  base prompt and both fallback corporate files are required.
+
+To adopt a project bundle, merge `.airg-prompts/system.md` into the project's protected default
+branch. Add `review-rules.md`, `architecture.md`, and `code-rules.md` in that directory as
+needed. Missing companion files are omitted. The existing project-sections switch controls
+architecture and code rules. Each project uses the same convention and Gateway configuration.
+The deployment's read-only prompt token needs access to the participating repositories and the
+fallback corporate repository. Reserve approval of prompt changes for trusted maintainers.
+
+Upgrade Gateway instances together before enabling project bundles. Before reverting to a
+Gateway build that predates bundles, stop new bundle reviews and drain queued and running
+bundle jobs with the updated Gateway. The older formatter cannot interpret an explicit
+absence of bundle review rules.
 
 With the kill-switch at its default (`false`), `GatewayProperties.validateOnStartup()` skips all
 `gateway.prompt.*` validation, including `GITLAB_PROMPT_TOKEN`'s presence check, and behavior is

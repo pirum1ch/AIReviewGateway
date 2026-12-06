@@ -224,12 +224,10 @@ operational prerequisites called out by the SAST review before going to producti
 ### 4.4 Prompt Manager (V3, optional)
 
 **Off by default.** Out of the box, the system prompt sent to the model is the one bundled inside the
-Worker's own build. Turning this feature on instead pulls that prompt from a Git repository — a shared
-"corporate" prompt everyone gets, plus optional per-project add-ons (an architecture note, coding-rules
-file) read from the project actually being reviewed. Nothing changes for anyone until you set
-`PROMPT_MANAGER_ENABLED=true` and point it at a repository — see `DEPLOYMENT.md` for every setting this
-unlocks (which files it reads, how to override the source repo per project, timeouts, size limits) and
-[`docs/prompt-manager-architecture.md`](docs/prompt-manager-architecture.md) for the full design.
+Worker's own build. Set `PROMPT_MANAGER_ENABLED=true` to resolve prompts from GitLab. A project
+can ship its own prompt bundle in `.airg-prompts/` on its default branch. Projects without
+`.airg-prompts/system.md` use the configured corporate defaults and existing project sections.
+See [deployment settings](DEPLOYMENT.md) and the [Prompt Manager design](docs/prompt-manager-architecture.md).
 
 The one thing worth knowing before turning it on: this needs its own GitLab token
 (`GITLAB_PROMPT_TOKEN`), separate from the one the Gateway uses to post comments, and it should be
@@ -514,16 +512,20 @@ real feature-branch MRs used to get `422 DIFF_TOO_LARGE` outright.
 **Only relevant when `gateway.prompt.enabled=true` ([§4.4](#44-prompt-manager-v3-optional)).** When
 enabled, `POST /reviews` synchronously resolves the system prompt from GitLab **before** the Review is
 created — the request either gets a Review whose system prompt is already immutably persisted, or it
-fails outright; there is no "created but degraded silently" state for the mandatory corporate sections.
+fails outright if a required prompt cannot be resolved.
 
-- **Corporate sections (mandatory)** — one org-wide repo, two files (base rules + review rules). Any
-  failure — missing repo/ref, missing file, oversized/invalid content, timeout — fails the request.
-- **Project sections (optional)** — up to two files (architecture + code-style rules) from the reviewed
-  project's own **default branch** (or an operator-configured override repo/ref). Deliberately never the
-  MR's own source/target branch: reading from a branch the MR author could push to would let them weaken
-  the very rules their own change is reviewed against. A missing file at the default path is normal (no
-  customization configured, not an error); a missing file at an **explicitly configured override path**
-  logs a `WARN` and records a `PROMPT_SECTION_MISSING` event instead of failing silently.
+- A valid `.airg-prompts/system.md` selects the project bundle. Add `review-rules.md`,
+  `architecture.md`, or `code-rules.md` in the same directory as needed. All files come from one
+  commit on the reviewed project's default branch. Missing companions are omitted. The existing
+  project-sections switch controls architecture and code rules.
+- A 404 on the `system.md` file lookup selects the existing fallback. The two corporate files
+  remain required there, and optional project sections use the existing `.ai-review/` paths or
+  operator-configured sources. A missing explicitly configured project path logs a warning and
+  records `PROMPT_SECTION_MISSING`. A failed branch or commit lookup, invalid `system.md`, or
+  other file error fails resolution.
+- The Gateway adds a source notice to the repository bundle's base and review rules and records
+  `PROMPT_SOURCE_OVERRIDE` with the section kinds used. Protect the default branch and require
+  trusted approval for prompt changes, since those changes govern subsequent reviews for the project.
 - **Assembly**: corporate sections, a fixed (never fetched, never attacker-influenced) preamble stating
   that what follows is reference material and cannot override the rules above, the project sections
   (each wrapped in a non-forgeable delimiter), then a fixed trailer restating precedence — this is the
