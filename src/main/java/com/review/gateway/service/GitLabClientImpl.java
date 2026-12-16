@@ -612,6 +612,84 @@ public class GitLabClientImpl implements GitLabClient {
         return List.copyOf(results);
     }
 
+    // ---- B2: Project ID resolution, MR notes (Prompt Model Layers v2) ----
+
+    @Override
+    public Long resolveProjectId(String projectRef) {
+        try {
+            ProjectIdResponse response = gitLabPromptRestClient.get()
+                    .uri(PROJECT_PATH, projectRef)
+                    .retrieve()
+                    .body(ProjectIdResponse.class);
+            if (response == null || response.id() == null) {
+                throw new PromptSourceUnavailableException("GitLab project lookup returned no numeric id");
+            }
+            return response.id();
+        } catch (RestClientException failure) {
+            log.warn("GitLab project ID resolution failed for project ref \"{}\": {}",
+                    projectRef, failure.getClass().getSimpleName());
+            throw new PromptSourceUnavailableException(
+                    "Failed to resolve project ID for \"" + projectRef + "\"", failure);
+        }
+    }
+
+    @Override
+    public Optional<Long> createMergedNote(Long projectId, Long mergeRequestId, String body) {
+        try {
+            NoteApiResponseV2 response = gitLabRestClient.post()
+                    .uri(uriBuilder -> uriBuilder.path(NOTES_PATH)
+                            .queryParam("body", body)
+                            .build(projectId, mergeRequestId))
+                    .retrieve()
+                    .body(NoteApiResponseV2.class);
+            return response != null && response.id() != null
+                    ? Optional.of(response.id())
+                    : Optional.empty();
+        } catch (RestClientException failure) {
+            log.warn("GitLab merged note creation failed for project={} mr={}: {}",
+                    projectId, mergeRequestId, failure.getClass().getSimpleName());
+            return Optional.empty();
+        }
+    }
+
+    @Override
+    public Optional<List<MergedNote>> listMergedNotes(Long projectId, Long mergeRequestId) {
+        try {
+            List<MergedNote> notes = new ArrayList<>();
+            int maxPages = 10;
+            for (int page = 1; page <= maxPages; page++) {
+                int currentPage = page;
+                NoteApiResponseV2[] pageArray = gitLabRestClient.get()
+                        .uri(uriBuilder -> uriBuilder.path(NOTES_PATH)
+                                .queryParam("per_page", "20")
+                                .queryParam("page", currentPage)
+                                .build(projectId, mergeRequestId))
+                        .retrieve()
+                        .body(NoteApiResponseV2[].class);
+                List<NoteApiResponseV2> pageItems = pageArray != null ? List.of(pageArray) : List.of();
+                if (pageItems.isEmpty()) {
+                    return Optional.of(List.copyOf(notes));
+                }
+                for (NoteApiResponseV2 item : pageItems) {
+                    notes.add(new MergedNote(item.id(), item.body(),
+                            toMergedNoteAuthor(item.author())));
+                }
+            }
+            return Optional.of(List.copyOf(notes));
+        } catch (RestClientException failure) {
+            log.warn("GitLab merged notes read failed for project={} mr={}: {}",
+                    projectId, mergeRequestId, failure.getClass().getSimpleName());
+            return Optional.empty();
+        }
+    }
+
+    private Author toMergedNoteAuthor(NoteAuthorApi author) {
+        if (author == null) {
+            return null;
+        }
+        return new Author(author.id(), author.username(), author.bot());
+    }
+
     private <T> PageResult<T> fetchPage(org.springframework.http.client.ClientHttpResponse response, Class<T> elementType)
             throws IOException {
         HttpStatusCode status = response.getStatusCode();
@@ -777,12 +855,25 @@ public class GitLabClientImpl implements GitLabClient {
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
-    private record NoteApiResponse(NoteAuthorApi author, String body) {
+    private record NoteApiResponse(NoteAuthorBriefApi author, String body) {
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
-    private record NoteAuthorApi(Long id) {
+    private record NoteAuthorBriefApi(Long id) {
     }
+
+    // ---- B2: Project ID resolution, MR notes (Prompt Model Layers v2) ----
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    private record ProjectIdResponse(Long id) {}
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    private record NoteApiResponseV2(Long id, String body, NoteAuthorApi author) {}
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    private record NoteAuthorApi(Long id, String username, boolean bot) {}
+
+    // ---- Prompt Manager (V3, gitLabPromptRestClient, architecture §7) ----
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     private record MergeRequestListItemApiResponse(@JsonProperty("project_id") Long projectId, Long iid, String sha) {

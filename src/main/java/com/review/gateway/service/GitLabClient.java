@@ -159,6 +159,43 @@ public interface GitLabClient {
     record CompareResult(boolean compareTimeout, List<DiffEntry> files) {
     }
 
+    // ---- B2: Project ID resolution, MR notes (Prompt Model Layers v2) ----
+
+    /**
+     * Resolves {@code projectRef}'s numeric GitLab project ID. Used for self-reference checking
+     * against the reviewed project's numeric ID — the path-based API only works for lookups,
+     * not for the numeric ID field itself.
+     *
+     * @throws PromptSourceUnavailableException on any non-2xx response (including 404)
+     */
+    Long resolveProjectId(String projectRef);
+
+    /**
+     * Creates a note on the given Merge Request, returning the server-assigned note id.
+     * Uses the write-scoped {@code gitLabRestClient} (same as {@link #postDiscussion}).
+     *
+     * @return the GitLab note id, or {@link Optional#empty()} on any failure (best-effert for
+     *         notification delivery — the caller retries rather than fails)
+     */
+    Optional<Long> createMergedNote(Long projectId, Long mergeRequestId, String body);
+
+    /**
+     * Lists recent MR notes for author verification during uncertain delivery follow-up.
+     * Paginates with {@code per_page=20} up to a bounded page count.
+     *
+     * @return the list of notes, or {@link Optional#empty()} on any read failure (best-effort,
+     *         never throws — caller acts on empty as "verification unavailable")
+     */
+    Optional<List<MergedNote>> listMergedNotes(Long projectId, Long mergeRequestId);
+
+    /** A GitLab MR note/comment with author metadata. */
+    record MergedNote(Long id, String body, Author author) {
+    }
+
+    /** GitLab user identity for note author verification. */
+    record Author(Long id, String username, boolean bot) {
+    }
+
     /**
      * One per-file entry as GitLab's {@code /compare}/{@code /changes} JSON actually shapes it
      * (empirically confirmed field list, threat model plan §"Поправка после эмпирической проверки"):

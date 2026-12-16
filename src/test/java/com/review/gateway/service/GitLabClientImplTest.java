@@ -919,4 +919,220 @@ class GitLabClientImplTest {
         assertThat(refs).hasSize(1);
         diffMockServer.verify(); // only one page was ever requested
     }
+
+    // ---- B2: resolveProjectId (Prompt Model Layers v2) ----
+
+    @Test
+    void resolveProjectIdReturnsNumericId() {
+        promptMockServer.expect(requestTo(BASE_URL + "/projects/42"))
+                .andExpect(method(GET))
+                .andExpect(header("PRIVATE-TOKEN", "test-gitlab-prompt-token-01234567890"))
+                .andRespond(withSuccess("{\"id\": 999999}", MediaType.APPLICATION_JSON));
+
+        Long id = client.resolveProjectId("42");
+
+        assertThat(id).isEqualTo(999999L);
+        promptMockServer.verify();
+    }
+
+    @Test
+    void resolveProjectIdUrlEncodesAGroupPath() {
+        promptMockServer.expect(requestTo(BASE_URL + "/projects/org%2Fteam-a"))
+                .andRespond(withSuccess("{\"id\": 777}", MediaType.APPLICATION_JSON));
+
+        Long id = client.resolveProjectId("org/team-a");
+
+        assertThat(id).isEqualTo(777L);
+        promptMockServer.verify();
+    }
+
+    @Test
+    void resolveProjectId404IsUnavailable() {
+        promptMockServer.expect(requestTo(BASE_URL + "/projects/999"))
+                .andRespond(withStatus(org.springframework.http.HttpStatus.NOT_FOUND));
+
+        assertThatThrownBy(() -> client.resolveProjectId("999"))
+                .isInstanceOf(PromptSourceUnavailableException.class);
+    }
+
+    @Test
+    void resolveProjectIdServerErrorIsUnavailable() {
+        promptMockServer.expect(requestTo(BASE_URL + "/projects/42"))
+                .andRespond(withServerError());
+
+        assertThatThrownBy(() -> client.resolveProjectId("42"))
+                .isInstanceOf(PromptSourceUnavailableException.class);
+    }
+
+    @Test
+    void resolveProjectIdUsesPromptClientNotWriteClient() {
+        promptMockServer.expect(requestTo(BASE_URL + "/projects/42"))
+                .andExpect(header("PRIVATE-TOKEN", "test-gitlab-prompt-token-01234567890"))
+                .andRespond(withSuccess("{\"id\": 123}", MediaType.APPLICATION_JSON));
+
+        client.resolveProjectId("42");
+
+        promptMockServer.verify();
+        mockServer.verify(); // zero interactions on write-scoped client
+    }
+
+    // ---- B2: createMergedNote (Prompt Model Layers v2) ----
+
+    @Test
+    void createMergedNoteReturnsNoteIdOnSuccess() {
+        mockServer.expect(requestTo(BASE_URL + "/projects/10/merge_requests/5/notes?body=notification"))
+                .andExpect(method(POST))
+                .andRespond(withSuccess("{\"id\": 55, \"body\": \"notification\"}", MediaType.APPLICATION_JSON));
+
+        Optional<Long> noteId = client.createMergedNote(10L, 5L, "notification");
+
+        assertThat(noteId).contains(55L);
+        mockServer.verify();
+    }
+
+    @Test
+    void createMergedNoteReturnsEmptyOnServerError() {
+        mockServer.expect(requestTo(BASE_URL + "/projects/10/merge_requests/5/notes?body=notification"))
+                .andRespond(withServerError());
+
+        Optional<Long> noteId = client.createMergedNote(10L, 5L, "notification");
+
+        assertThat(noteId).isEmpty();
+        mockServer.verify();
+    }
+
+    @Test
+    void createMergedNoteReturnsEmptyOnEmptyBodyResponse() {
+        mockServer.expect(requestTo(BASE_URL + "/projects/10/merge_requests/5/notes?body=notification"))
+                .andRespond(withSuccess("{}", MediaType.APPLICATION_JSON));
+
+        Optional<Long> noteId = client.createMergedNote(10L, 5L, "notification");
+
+        assertThat(noteId).isEmpty();
+    }
+
+    @Test
+    void createMergedNoteNeverThrowsOnFailure() {
+        mockServer.expect(requestTo(BASE_URL + "/projects/10/merge_requests/5/notes?body=notification"))
+                .andRespond(request -> {
+                    throw new java.io.IOException("connection refused");
+                });
+
+        Optional<Long> noteId = client.createMergedNote(10L, 5L, "notification");
+
+        assertThat(noteId).isEmpty();
+        mockServer.verify();
+    }
+
+    // ---- B2: listMergedNotes (Prompt Model Layers v2) ----
+
+    @Test
+    void listMergedNotesReturnsNotesFromSinglePage() {
+        mockServer.expect(requestTo(BASE_URL
+                        + "/projects/10/merge_requests/5/notes?per_page=20&page=1"))
+                .andExpect(method(GET))
+                .andExpect(header("PRIVATE-TOKEN", "test-gitlab-token-0123456789012345"))
+                .andRespond(withSuccess("""
+                        [{"id": 1, "body": "first", "author": {"id": 35, "username": "alice", "bot": false}},
+                         {"id": 2, "body": "second", "author": {"id": 42, "username": "bot-1", "bot": true}}]
+                        """, MediaType.APPLICATION_JSON));
+        // empty page 2 signals "no more data" to the loop
+        mockServer.expect(requestTo(BASE_URL
+                        + "/projects/10/merge_requests/5/notes?per_page=20&page=2"))
+                .andRespond(withSuccess("[]", MediaType.APPLICATION_JSON));
+
+        Optional<List<GitLabClient.MergedNote>> notes = client.listMergedNotes(10L, 5L);
+
+        assertThat(notes).isPresent();
+        assertThat(notes.get()).hasSize(2);
+        assertThat(notes.get().get(0).id()).isEqualTo(1L);
+        assertThat(notes.get().get(0).author().username()).isEqualTo("alice");
+        assertThat(notes.get().get(0).author().bot()).isFalse();
+        assertThat(notes.get().get(1).author().bot()).isTrue();
+        mockServer.verify();
+    }
+
+    @Test
+    void listMergedNotesPaginatesAcrossMultiplePages() {
+        mockServer.expect(requestTo(BASE_URL
+                        + "/projects/10/merge_requests/5/notes?per_page=20&page=1"))
+                .andRespond(withSuccess("""
+                        [{"id": 1, "body": "note-1", "author": {"id": 35, "username": "alice", "bot": false}}]
+                        """, MediaType.APPLICATION_JSON));
+        mockServer.expect(requestTo(BASE_URL
+                        + "/projects/10/merge_requests/5/notes?per_page=20&page=2"))
+                .andRespond(withSuccess("""
+                        [{"id": 2, "body": "note-2", "author": {"id": 42, "username": "bob", "bot": false}}]
+                        """, MediaType.APPLICATION_JSON));
+        // empty page 3 signals "no more data" to the loop
+        mockServer.expect(requestTo(BASE_URL
+                        + "/projects/10/merge_requests/5/notes?per_page=20&page=3"))
+                .andRespond(withSuccess("[]", MediaType.APPLICATION_JSON));
+
+        Optional<List<GitLabClient.MergedNote>> notes = client.listMergedNotes(10L, 5L);
+
+        assertThat(notes).isPresent();
+        assertThat(notes.get()).hasSize(2);
+        assertThat(notes.get().get(0).id()).isEqualTo(1L);
+        assertThat(notes.get().get(1).id()).isEqualTo(2L);
+        mockServer.verify(); // three requests: pages 1, 2, 3 (empty)
+    }
+
+    @Test
+    void listMergedNotesReturnsEmptyOnServerError() {
+        mockServer.expect(requestTo(BASE_URL
+                        + "/projects/10/merge_requests/5/notes?per_page=20&page=1"))
+                .andRespond(withServerError());
+
+        Optional<List<GitLabClient.MergedNote>> notes = client.listMergedNotes(10L, 5L);
+
+        assertThat(notes).isEmpty();
+        mockServer.verify();
+    }
+
+    @Test
+    void listMergedNotesNeverThrowsOnFailure() {
+        mockServer.expect(requestTo(BASE_URL
+                        + "/projects/10/merge_requests/5/notes?per_page=20&page=1"))
+                .andRespond(request -> {
+                    throw new java.io.IOException("connection refused");
+                });
+
+        Optional<List<GitLabClient.MergedNote>> notes = client.listMergedNotes(10L, 5L);
+
+        assertThat(notes).isEmpty();
+        mockServer.verify();
+    }
+
+    @Test
+    void listMergedNotesEmptyPageReturnsPresentEmptyList() {
+        mockServer.expect(requestTo(BASE_URL
+                        + "/projects/10/merge_requests/5/notes?per_page=20&page=1"))
+                .andRespond(withSuccess("[]", MediaType.APPLICATION_JSON));
+
+        Optional<List<GitLabClient.MergedNote>> notes = client.listMergedNotes(10L, 5L);
+
+        assertThat(notes).isPresent();
+        assertThat(notes.get()).isEmpty();
+    }
+
+    @Test
+    void listMergedNotesBoundedToTenPagesNeverExceedsLimit() {
+        // Each page returns exactly 20 items, so 11 pages would be needed to reach 201.
+        // Verify that only 10 pages are requested and page 10 is the last one fetched.
+        for (int page = 1; page <= 10; page++) {
+            final int p = page;
+            mockServer.expect(requestTo(BASE_URL
+                            + "/projects/10/merge_requests/5/notes?per_page=20&page=" + page))
+                    .andRespond(withSuccess("""
+                            [{"id": %d, "body": "note-%d", "author": {"id": 1, "username": "a", "bot": false}}]
+                            """.formatted(p, p), MediaType.APPLICATION_JSON));
+        }
+
+        Optional<List<GitLabClient.MergedNote>> notes = client.listMergedNotes(10L, 5L);
+
+        assertThat(notes).isPresent();
+        assertThat(notes.get()).hasSize(10); // page 10 has only 1 item (less than 20, so it's the last)
+        mockServer.verify(); // exactly 10 pages requested
+    }
 }
