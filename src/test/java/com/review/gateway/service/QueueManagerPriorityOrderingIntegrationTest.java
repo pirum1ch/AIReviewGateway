@@ -47,6 +47,8 @@ class QueueManagerPriorityOrderingIntegrationTest extends AbstractPostgresIntegr
 
     @Autowired
     private ReviewRepository reviewRepository;
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.review.gateway.repository.ReviewPromptNotificationRepository notificationRepository;
     @Autowired
     private ReviewJobRepository reviewJobRepository;
     @Autowired
@@ -68,6 +70,7 @@ class QueueManagerPriorityOrderingIntegrationTest extends AbstractPostgresIntegr
 
     @AfterEach
     void cleanUpCommittedRows() {
+        notificationRepository.deleteAll();
         reviewRepository.deleteAll();
         backendRepository.deleteAll();
     }

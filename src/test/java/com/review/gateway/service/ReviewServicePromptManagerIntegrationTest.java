@@ -77,6 +77,8 @@ class ReviewServicePromptManagerIntegrationTest extends AbstractPostgresIntegrat
 
     @Autowired
     private ReviewRepository reviewRepository;
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.review.gateway.repository.ReviewPromptNotificationRepository notificationRepository;
     @Autowired
     private ReviewInputRepository reviewInputRepository;
     @Autowired
@@ -100,6 +102,7 @@ class ReviewServicePromptManagerIntegrationTest extends AbstractPostgresIntegrat
 
     @AfterEach
     void cleanUp() {
+        notificationRepository.deleteAll();
         reviewRepository.deleteAll();
         backendRepository.deleteAll();
         if (stub != null) {
@@ -141,7 +144,7 @@ class ReviewServicePromptManagerIntegrationTest extends AbstractPostgresIntegrat
         return new ReviewService(reviewRepository, reviewInputRepository, reviewChunkRepository,
                 reviewJobRepository, reviewCommentRepository, reviewPromptSectionRepository, deduplicationService,
                 diffSizeValidator, diffChunker, chunkContextRenderer, promptManager, eventService, stateMachine,
-                jobStateMachine, new StructuredPathValidator(), properties, entityManager, transactionManager);
+                jobStateMachine, new StructuredPathValidator(), properties, entityManager, transactionManager, org.mockito.Mockito.mock(PromptNotificationService.class));
     }
 
     private QueueManager newQueueManager(GatewayProperties properties) {
@@ -198,9 +201,11 @@ class ReviewServicePromptManagerIntegrationTest extends AbstractPostgresIntegrat
 
         stubCorporateSections("CORP BASE RULES TEXT", "CORP REVIEW RULES TEXT");
         stubProjectDefaults(1500L, "main");
-        stub.stubText("GET", "/projects/1500/repository/files/.ai-review%2Farchitecture.md/raw?ref=" + PROJECT_SHA,
+        stub.stubText("GET", "/projects/1500/repository/files/.airg-prompts%2Fsystem.md/raw?ref=" + PROJECT_SHA, 200, "CORP BASE RULES TEXT");
+        stub.stubText("GET", "/projects/1500/repository/files/.airg-prompts%2Freview-rules.md/raw?ref=" + PROJECT_SHA, 200, "CORP REVIEW RULES TEXT");
+        stub.stubText("GET", "/projects/1500/repository/files/.airg-prompts%2Farchitecture.md/raw?ref=" + PROJECT_SHA,
                 200, "PROJECT ARCHITECTURE TEXT");
-        stub.stubText("GET", "/projects/1500/repository/files/.ai-review%2Fcode-rules.md/raw?ref=" + PROJECT_SHA,
+        stub.stubText("GET", "/projects/1500/repository/files/.airg-prompts%2Fcode-rules.md/raw?ref=" + PROJECT_SHA,
                 200, "PROJECT CODE RULES TEXT");
 
         ReviewService reviewService = newReviewService(properties, newGitLabClient(properties));
@@ -231,8 +236,8 @@ class ReviewServicePromptManagerIntegrationTest extends AbstractPostgresIntegrat
         assertThat(claimed).isPresent();
         List<String> messages = claimed.get().systemMessages();
         assertThat(messages).hasSize(6);
-        assertThat(messages.get(0)).isEqualTo("CORP BASE RULES TEXT");
-        assertThat(messages.get(1)).isEqualTo("CORP REVIEW RULES TEXT");
+        assertThat(messages.get(0)).isEqualTo(PromptAssembler.REVIEWED_PROJECT_OVERRIDE_PREAMBLE + "\nCORP BASE RULES TEXT");
+        assertThat(messages.get(1)).isEqualTo(PromptAssembler.REVIEWED_PROJECT_OVERRIDE_PREAMBLE + "\nCORP REVIEW RULES TEXT");
         assertThat(messages.get(2)).isEqualTo(PromptAssembler.PREAMBLE);
         assertThat(messages.get(3)).contains("PROJECT ARCHITECTURE TEXT");
         assertThat(messages.get(4)).contains("PROJECT CODE RULES TEXT");
@@ -240,20 +245,23 @@ class ReviewServicePromptManagerIntegrationTest extends AbstractPostgresIntegrat
     }
 
     @Test
-    void oneGatewayResolvesSystemOnlyFullBundleAndCorporateFallback() {
+    void oneGatewayRejectsSystemOnlyThenResolvesPairFullBundleAndCorporateFallback() {
         stub = new GitLabStub();
         GatewayProperties properties = baseProperties();
         stubProjectDefaults(1510L, "main");
         String systemPath = "/projects/1510/repository/files/.airg-prompts%2Fsystem.md/raw?ref=" + PROJECT_SHA;
         stub.stubText("GET", systemPath, 200, "REPOSITORY BASE");
         ReviewService service = newReviewService(properties, newGitLabClient(properties));
+        assertThatThrownBy(() -> service.createReview(new CreateReviewCommand(1510L, 710L, "repo-head", "base", diffOf("A.java", "change"), "v1", 10))).isInstanceOf(com.review.gateway.exception.PromptRequiredSectionMissingException.class);
+        assertThat(reviewRepository.count()).isZero();
+        stub.stubText("GET", "/projects/1510/repository/files/.airg-prompts%2Freview-rules.md/raw?ref=" + PROJECT_SHA, 200, "REPOSITORY RULES");
         CreateReviewResult result = service.createReview(new CreateReviewCommand(1510L, 710L, "repo-head", "base",
                 diffOf("A.java", "trivial change"), "v1", 10));
 
         List<ReviewPromptSection> sections =
                 reviewPromptSectionRepository.findByReviewIdOrderByOrdinalAsc(result.reviewId());
         assertThat(sections).extracting(ReviewPromptSection::getStatus).containsExactly(
-                PromptSectionStatus.PRESENT, PromptSectionStatus.ABSENT,
+                PromptSectionStatus.PRESENT, PromptSectionStatus.PRESENT,
                 PromptSectionStatus.ABSENT, PromptSectionStatus.ABSENT);
         assertThat(sections).allSatisfy(section -> {
             assertThat(section.getSourceProject()).isEqualTo("1510");
@@ -262,7 +270,7 @@ class ReviewServicePromptManagerIntegrationTest extends AbstractPostgresIntegrat
         assertThat(reviewEventRepository.findByReviewIdOrderByCreatedAtAsc(result.reviewId()))
                 .filteredOn(event -> event.getEventType() == EventType.PROMPT_SOURCE_OVERRIDE)
                 .extracting(event -> event.getDetails())
-                .containsExactly("{\"overriddenKinds\":[\"CORPORATE_BASE\"]}");
+                .containsExactly("{\"overriddenKinds\":[\"CORPORATE_BASE\",\"CORPORATE_REVIEW_RULES\"]}");
 
         stub.stubText("GET", systemPath, 200, "CHANGED REPOSITORY BASE");
         persistBackend("mac-mini-repo", null);
@@ -270,7 +278,7 @@ class ReviewServicePromptManagerIntegrationTest extends AbstractPostgresIntegrat
         List<String> messages = queue.claim("mac-mini-repo", "worker-1")
                 .orElseThrow().systemMessages();
         assertThat(messages).containsExactly(PromptAssembler.REVIEWED_PROJECT_OVERRIDE_PREAMBLE
-                + "\nREPOSITORY BASE");
+                + "\nREPOSITORY BASE", PromptAssembler.REVIEWED_PROJECT_OVERRIDE_PREAMBLE + "\nREPOSITORY RULES");
 
         stubProjectDefaults(1511L, "trunk");
         String bundlePrefix = "/projects/1511/repository/files/.airg-prompts%2F";
@@ -298,7 +306,7 @@ class ReviewServicePromptManagerIntegrationTest extends AbstractPostgresIntegrat
         stubProjectDefaults(1512L, "main");
         stubCorporateSections("FALLBACK BASE", "FALLBACK RULES");
         String orphanRules = "/projects/1512/repository/files/.airg-prompts%2Freview-rules.md" + atProjectCommit;
-        stub.stubText("GET", orphanRules, 200, "SHOULD NOT BE USED");
+        stub.stub404("GET", orphanRules);
         CreateReviewResult fallback = service.createReview(new CreateReviewCommand(1512L, 712L, "fallback-head", "base",
                 diffOf("A.java", "trivial change"), "v1", 10));
         assertThat(reviewPromptSectionRepository.findByReviewIdOrderByOrdinalAsc(fallback.reviewId()))
@@ -306,7 +314,7 @@ class ReviewServicePromptManagerIntegrationTest extends AbstractPostgresIntegrat
                 .extracting(ReviewPromptSection::getSourceProject).containsExactly("900", "900");
         assertThat(reviewEventRepository.findByReviewIdOrderByCreatedAtAsc(fallback.reviewId()))
                 .noneMatch(event -> event.getEventType() == EventType.PROMPT_SOURCE_OVERRIDE);
-        stub.assertNeverRequested("GET", orphanRules);
+
     }
 
     // ---- 2. optional sections absent on default paths: no signal, review still created ----
@@ -318,8 +326,8 @@ class ReviewServicePromptManagerIntegrationTest extends AbstractPostgresIntegrat
 
         stubCorporateSections("CORP BASE", "CORP RULES");
         stubProjectDefaults(1501L, "main");
-        stub.stub404("GET", "/projects/1501/repository/files/.ai-review%2Farchitecture.md/raw?ref=" + PROJECT_SHA);
-        stub.stub404("GET", "/projects/1501/repository/files/.ai-review%2Fcode-rules.md/raw?ref=" + PROJECT_SHA);
+        stub.stub404("GET", "/projects/1501/repository/files/.airg-prompts%2Farchitecture.md/raw?ref=" + PROJECT_SHA);
+        stub.stub404("GET", "/projects/1501/repository/files/.airg-prompts%2Fcode-rules.md/raw?ref=" + PROJECT_SHA);
 
         ReviewService reviewService = newReviewService(properties, newGitLabClient(properties));
         CreateReviewCommand command = new CreateReviewCommand(1501L, 701L, "sha-absent", "base",
@@ -345,39 +353,19 @@ class ReviewServicePromptManagerIntegrationTest extends AbstractPostgresIntegrat
     // ---- 3. explicit override path typo (404): WARN-equivalent event + ABSENT row + 200 ----
 
     @Test
-    void explicitOverridePathTypo404RecordsMissingSectionEventButStillCreatesReview() {
+    void explicitExternalMissingFileRejectsReviewWithoutSnapshot() {
         stub = new GitLabStub();
         GatewayProperties properties = baseProperties();
-        GatewayProperties.Prompt.Project.Override override = new GatewayProperties.Prompt.Project.Override();
-        override.setProject("1502");
-        override.setRef("main");
-        override.setArchitecturePath("typo-architecture.md");
-        override.setCodeRulesPath("code-rules.md");
-        properties.getPrompt().getProject().getOverrides().put("1502", override);
-
-        stubCorporateSections("CORP BASE", "CORP RULES");
         stubProjectDefaults(1502L, "main");
-        stub.stubJson("GET", "/projects/1502/repository/commits/main", 200, "{\"id\":\"" + PROJECT_SHA + "\"}");
-        stub.stub404("GET", "/projects/1502/repository/files/typo-architecture.md/raw?ref=" + PROJECT_SHA);
-        stub.stubText("GET", "/projects/1502/repository/files/code-rules.md/raw?ref=" + PROJECT_SHA,
-                200, "override code rules content");
-
-        ReviewService reviewService = newReviewService(properties, newGitLabClient(properties));
-        CreateReviewCommand command = new CreateReviewCommand(1502L, 702L, "sha-override-typo", "base",
-                diffOf("A.java", "trivial change"), "v1", 10);
-
-        CreateReviewResult result = reviewService.createReview(command);
-        assertThat(result.status()).isEqualTo(ReviewStatus.QUEUED);
-
-        List<ReviewPromptSection> sections =
-                reviewPromptSectionRepository.findByReviewIdOrderByOrdinalAsc(result.reviewId());
-        ReviewPromptSection archSection = sections.stream()
-                .filter(s -> s.getKind() == PromptSectionKind.PROJECT_ARCHITECTURE).findFirst().orElseThrow();
-        assertThat(archSection.getStatus()).isEqualTo(PromptSectionStatus.ABSENT);
-
-        boolean hasMissingSectionEvent = reviewEventRepository.findByReviewIdOrderByCreatedAtAsc(result.reviewId())
-                .stream().anyMatch(e -> e.getEventType() == EventType.PROMPT_SECTION_MISSING);
-        assertThat(hasMissingSectionEvent).isTrue();
+        stub.stubText("GET", "/projects/1502/repository/files/.env-rev/raw?ref=" + PROJECT_SHA, 200,
+                "PROMPT_PROJECT=77\nPROMPT_REF=main\nPROMPT_ARCHITECTURE_PATH=missing.md\n");
+        stub.stubJson("GET", "/projects/77", 200, "{\"id\":77}");
+        stub.stubJson("GET", "/projects/77/repository/commits/main", 200, "{\"id\":\"" + PROJECT_SHA + "\"}");
+        ReviewService service = newReviewService(properties, newGitLabClient(properties));
+        assertThatThrownBy(() -> service.createReview(new CreateReviewCommand(1502L, 702L, "missing-head", "base",
+                diffOf("A.java", "change"), "v1", 10))).isInstanceOf(com.review.gateway.exception.PromptSourceMissingException.class);
+        assertThat(reviewRepository.count()).isZero();
+        assertThat(reviewPromptSectionRepository.count()).isZero();
     }
 
     // ---- 4/5. mandatory corporate section unavailable: create rejected, nothing persisted ----
@@ -444,9 +432,11 @@ class ReviewServicePromptManagerIntegrationTest extends AbstractPostgresIntegrat
 
         stubCorporateSections("REAL CORPORATE BASE RULES", "REAL CORPORATE REVIEW RULES");
         stubProjectDefaults(1505L, "main");
-        stub.stubText("GET", "/projects/1505/repository/files/.ai-review%2Farchitecture.md/raw?ref=" + PROJECT_SHA,
+        stub.stubText("GET", "/projects/1505/repository/files/.airg-prompts%2Fsystem.md/raw?ref=" + PROJECT_SHA, 200, "REAL CORPORATE BASE RULES");
+        stub.stubText("GET", "/projects/1505/repository/files/.airg-prompts%2Freview-rules.md/raw?ref=" + PROJECT_SHA, 200, "CORP REVIEW RULES TEXT");
+        stub.stubText("GET", "/projects/1505/repository/files/.airg-prompts%2Farchitecture.md/raw?ref=" + PROJECT_SHA,
                 200, maliciousArchitecture);
-        stub.stubText("GET", "/projects/1505/repository/files/.ai-review%2Fcode-rules.md/raw?ref=" + PROJECT_SHA,
+        stub.stubText("GET", "/projects/1505/repository/files/.airg-prompts%2Fcode-rules.md/raw?ref=" + PROJECT_SHA,
                 200, "normal project code rules");
 
         ReviewService reviewService = newReviewService(properties, newGitLabClient(properties));

@@ -616,71 +616,116 @@ public class GitLabClientImpl implements GitLabClient {
 
     @Override
     public Long resolveProjectId(String projectRef) {
-        try {
-            ProjectIdResponse response = gitLabPromptRestClient.get()
-                    .uri(PROJECT_PATH, projectRef)
-                    .retrieve()
-                    .body(ProjectIdResponse.class);
-            if (response == null || response.id() == null) {
-                throw new PromptSourceUnavailableException("GitLab project lookup returned no numeric id");
-            }
-            return response.id();
-        } catch (RestClientException failure) {
-            log.warn("GitLab project ID resolution failed for project ref \"{}\": {}",
-                    projectRef, failure.getClass().getSimpleName());
-            throw new PromptSourceUnavailableException(
-                    "Failed to resolve project ID for \"" + projectRef + "\"", failure);
+        if (PromptConfigValidator.validateProjectRef(projectRef) != null) {
+            throw new com.review.gateway.exception.PromptConfigInvalidException("Invalid project reference");
         }
+        try {
+            return gitLabPromptRestClient.get().uri(PROJECT_PATH, projectRef)
+                    .exchange((request, response) -> {
+                        if (!response.getStatusCode().is2xxSuccessful()) {
+                            throw new PromptSourceUnavailableException("GitLab project lookup failed");
+                        }
+                        var json = diffObjectMapper.readTree(readBoundedBody(response));
+                        if (!json.path("id").isIntegralNumber() || !json.path("id").canConvertToLong()
+                                || json.path("id").asLong() <= 0) {
+                            throw new PromptSourceUnavailableException("GitLab project lookup returned invalid id");
+                        }
+                        return json.path("id").asLong();
+                    });
+        } catch (RestClientException failure) {
+            throw new PromptSourceUnavailableException("GitLab project lookup failed", failure);
+        }
+    }
+
+    @Override
+    public Optional<Long> currentWriteUserId() {
+        try {
+            return gitLabRestClient.get().uri("/user").exchange((request, response) -> {
+                if (response.getStatusCode().value() == 429) throw new NotificationRateLimitedException(parseRetryAfter(response.getHeaders()));
+                        if (!response.getStatusCode().is2xxSuccessful()) return Optional.empty();
+                var json = diffObjectMapper.readTree(readBoundedBody(response));
+                return json.path("id").canConvertToLong() && json.path("id").asLong() > 0
+                        ? Optional.of(json.path("id").asLong()) : Optional.empty();
+            });
+        } catch (NotificationRateLimitedException rateLimited) { throw rateLimited;
+        } catch (RateLimitedSignal rateLimited) { throw new NotificationRateLimitedException(rateLimited.retryAfterSeconds);
+        } catch (RuntimeException failure) { return Optional.empty(); }
+    }
+
+    @Override
+    public Optional<String> fetchNotificationHead(Long projectId, Long mergeRequestId) {
+        try {
+            return gitLabRestClient.get().uri(MERGE_REQUEST_PATH, projectId, mergeRequestId)
+                    .exchange((request, response) -> {
+                        if (response.getStatusCode().value() == 429) throw new NotificationRateLimitedException(parseRetryAfter(response.getHeaders()));
+                        if (!response.getStatusCode().is2xxSuccessful()) return Optional.empty();
+                        var json = diffObjectMapper.readTree(readBoundedBody(response));
+                        if (json.path("iid").asLong(-1) != mergeRequestId
+                                || json.path("project_id").asLong(-1) != projectId) return Optional.empty();
+                        String sha = json.path("sha").asText("");
+                        String state = json.path("state").asText();
+                        if (java.util.Set.of("closed", "merged", "locked").contains(state)) return Optional.of("closed");
+                        if (!"opened".equals(state)) return Optional.empty();
+                        return SHA_PATTERN.matcher(sha).matches() ? Optional.of(sha) : Optional.empty();
+                    });
+        } catch (NotificationRateLimitedException rateLimited) { throw rateLimited;
+        } catch (RateLimitedSignal rateLimited) { throw new NotificationRateLimitedException(rateLimited.retryAfterSeconds);
+        } catch (RuntimeException failure) { return Optional.empty(); }
     }
 
     @Override
     public Optional<Long> createMergedNote(Long projectId, Long mergeRequestId, String body) {
         try {
-            NoteApiResponseV2 response = gitLabRestClient.post()
-                    .uri(uriBuilder -> uriBuilder.path(NOTES_PATH)
-                            .queryParam("body", body)
-                            .build(projectId, mergeRequestId))
-                    .retrieve()
-                    .body(NoteApiResponseV2.class);
-            return response != null && response.id() != null
-                    ? Optional.of(response.id())
-                    : Optional.empty();
-        } catch (RestClientException failure) {
-            log.warn("GitLab merged note creation failed for project={} mr={}: {}",
-                    projectId, mergeRequestId, failure.getClass().getSimpleName());
-            return Optional.empty();
-        }
+            return gitLabRestClient.post().uri(NOTES_PATH, projectId, mergeRequestId)
+                    .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                    .body(java.util.Map.of("body", body))
+                    .exchange((request, response) -> {
+                        if (response.getStatusCode().value() == 429) {
+                            throw new NotificationRateLimitedException(parseRetryAfter(response.getHeaders()));
+                        }
+                        if (!response.getStatusCode().is2xxSuccessful()) return Optional.empty();
+                        var json = diffObjectMapper.readTree(readBoundedBody(response));
+                        return json.path("id").canConvertToLong() && json.path("id").asLong() > 0
+                                ? Optional.of(json.path("id").asLong()) : Optional.empty();
+                    });
+        } catch (NotificationRateLimitedException rateLimited) { throw rateLimited;
+        } catch (RateLimitedSignal rateLimited) { throw new NotificationRateLimitedException(rateLimited.retryAfterSeconds);
+        } catch (RuntimeException failure) { return Optional.empty(); }
     }
 
     @Override
     public Optional<List<MergedNote>> listMergedNotes(Long projectId, Long mergeRequestId) {
         try {
             List<MergedNote> notes = new ArrayList<>();
-            int maxPages = 10;
-            for (int page = 1; page <= maxPages; page++) {
+            long characters = 0;
+            java.time.Instant deadline = java.time.Instant.now().plus(properties.getNotification().getLeaseDuration().dividedBy(2));
+            for (int page = 1; page <= properties.getGitlab().getDiff().getMaxPages(); page++) {
+                if (java.time.Instant.now().isAfter(deadline)) return Optional.empty();
                 int currentPage = page;
-                NoteApiResponseV2[] pageArray = gitLabRestClient.get()
-                        .uri(uriBuilder -> uriBuilder.path(NOTES_PATH)
-                                .queryParam("per_page", "20")
-                                .queryParam("page", currentPage)
-                                .build(projectId, mergeRequestId))
-                        .retrieve()
-                        .body(NoteApiResponseV2[].class);
-                List<NoteApiResponseV2> pageItems = pageArray != null ? List.of(pageArray) : List.of();
-                if (pageItems.isEmpty()) {
-                    return Optional.of(List.copyOf(notes));
+                PageResult<NoteApiResponseV2> result = gitLabRestClient.get()
+                        .uri(builder -> builder.path(NOTES_PATH).queryParam("per_page", 100)
+                                .queryParam("page", currentPage).build(projectId, mergeRequestId))
+                        .exchange((request, response) -> {
+                            var parsed = fetchPage(response, NoteApiResponseV2.class);
+                            String link = response.getHeaders().getFirst("Link");
+                            boolean linkNext = link != null && link.matches("(?s).*rel=\"?next\"?.*");
+                            boolean unspecifiedFullPage = response.getHeaders().getFirst("X-Next-Page") == null
+                                    && parsed.items().size() >= 100;
+                            return new PageResult<>(parsed.items(), parsed.hasNext() || linkNext || unspecifiedFullPage);
+                        });
+                for (var item : result.items()) {
+                    if (item.id() == null || item.id() <= 0) return Optional.empty();
+                    characters += item.body() == null ? 0 : item.body().length();
+                    if (characters > properties.getGitlab().getDiff().getMaxResponseBytes()) return Optional.empty();
+                    notes.add(new MergedNote(item.id(), item.body(), toMergedNoteAuthor(item.author())));
                 }
-                for (NoteApiResponseV2 item : pageItems) {
-                    notes.add(new MergedNote(item.id(), item.body(),
-                            toMergedNoteAuthor(item.author())));
-                }
+                if (!result.hasNext()) return Optional.of(List.copyOf(notes));
             }
-            return Optional.of(List.copyOf(notes));
-        } catch (RestClientException failure) {
-            log.warn("GitLab merged notes read failed for project={} mr={}: {}",
-                    projectId, mergeRequestId, failure.getClass().getSimpleName());
+            // A truncated scan cannot prove the notification is absent.
             return Optional.empty();
-        }
+        } catch (NotificationRateLimitedException rateLimited) { throw rateLimited;
+        } catch (RateLimitedSignal rateLimited) { throw new NotificationRateLimitedException(rateLimited.retryAfterSeconds);
+        } catch (RuntimeException failure) { return Optional.empty(); }
     }
 
     private Author toMergedNoteAuthor(NoteAuthorApi author) {

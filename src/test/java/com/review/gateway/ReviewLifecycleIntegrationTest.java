@@ -43,12 +43,15 @@ class ReviewLifecycleIntegrationTest {
     private BackendRepository backendRepository;
     @Autowired
     private ReviewRepository reviewRepository;
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.review.gateway.repository.ReviewPromptNotificationRepository notificationRepository;
 
     @AfterEach
     void cleanUp() {
         // reviews -> review_jobs/review_inputs/... cascade ON DELETE; must go first so backends (still
         // referenced by review_jobs.backend_id until then) can be removed afterward without violating
         // the FK.
+        notificationRepository.deleteAll();
         reviewRepository.deleteAll();
         backendRepository.deleteAll();
     }

@@ -58,6 +58,8 @@ class StructuredOutputEndToEndIntegrationTest {
     private BackendRepository backendRepository;
     @Autowired
     private ReviewRepository reviewRepository;
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.review.gateway.repository.ReviewPromptNotificationRepository notificationRepository;
 
     @DynamicPropertySource
     static void allowV3(DynamicPropertyRegistry registry) {
@@ -79,6 +81,7 @@ class StructuredOutputEndToEndIntegrationTest {
 
     @AfterEach
     void cleanUp() {
+        notificationRepository.deleteAll();
         reviewRepository.deleteAll();
         backendRepository.deleteAll();
     }

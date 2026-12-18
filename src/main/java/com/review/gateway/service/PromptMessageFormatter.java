@@ -12,9 +12,11 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
 import java.util.EnumMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.stream.Collectors;
 
 /**
  * Claim-time (architecture §8): {@code review_prompt_sections} DB rows → {@code
@@ -152,4 +154,9 @@ public class PromptMessageFormatter {
         return PromptMessageFormat.fromNullable(properties.getPrompt().getMessageFormat())
                 .orElse(PromptMessageFormat.MULTI);
     }
+
+    // ========================================================================
+    // Notification rendering — B3 (Prompt Model Layers)
+    // ========================================================================
+
 }

@@ -104,7 +104,7 @@ class ReviewServiceTest {
         reviewService = new ReviewService(reviewRepository, reviewInputRepository, reviewChunkRepository,
                 reviewJobRepository, reviewCommentRepository, reviewPromptSectionRepository, deduplicationService,
                 diffSizeValidator, diffChunker, chunkContextRenderer, promptManager, eventService, stateMachine,
-                jobStateMachine, structuredPathValidator, properties, entityManager, transactionManager);
+                jobStateMachine, structuredPathValidator, properties, entityManager, transactionManager, org.mockito.Mockito.mock(PromptNotificationService.class));
     }
 
     private CreateReviewCommand command(String headSha) {

@@ -162,11 +162,7 @@ gateway:
       review-rules-path: ${PROMPT_CORPORATE_REVIEW_RULES_PATH:prompts/review-rules.md}       # путь к файлу правил ревью внутри корпоративного репозитория
     project:
       enabled: true                # включает подмешивание промпт-файлов конкретного проекта (репозитория, для которого делается Review), в дополнение к корпоративным
-      # ref всегда берётся из ветки по умолчанию проекта, если только не задан явный ref в
-      # gateway.prompt.project.overrides.*.ref (архитектура §0.1) -- поэтому отдельной переменной
-      # окружения верхнего уровня для него намеренно нет.
-      architecture-path: .ai-review/architecture.md   # путь к файлу описания архитектуры проекта внутри самого проекта
-      code-rules-path: .ai-review/code-rules.md       # путь к файлу правил кодирования проекта внутри самого проекта
+      # Project sources use .env-rev and fixed .airg-prompts paths.
     error-handling:
       on-error: ${PROMPT_ON_ERROR:FAIL}   # FAIL | SKIP_OPTIONAL -- corporate sections are ALWAYS FAIL, not configurable — поведение при ошибке получения промпт-секции: FAIL (прервать Review) или SKIP_OPTIONAL (пропустить необязательную секцию); для корпоративных секций всегда FAIL, не настраивается
     message-format: MULTI       # MULTI | SINGLE -- default MULTI (PMR-22); backends.prompt_message_format overrides per-backend — формат передачи системного промпта модели: несколькими system-сообщениями (MULTI) или одним объединённым сообщением (SINGLE); переопределяется индивидуально по backend'у

@@ -56,6 +56,8 @@ class DiffPositionAnchoringEndToEndTest {
     private PublishRetryService publishRetryService;
     @Autowired
     private ReviewRepository reviewRepository;
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.review.gateway.repository.ReviewPromptNotificationRepository notificationRepository;
     @Autowired
     private ReviewCommentRepository reviewCommentRepository;
     @Autowired
@@ -66,6 +68,7 @@ class DiffPositionAnchoringEndToEndTest {
 
     @AfterEach
     void cleanUp() {
+        notificationRepository.deleteAll();
         reviewRepository.deleteAll();
     }
 
@@ -74,6 +77,11 @@ class DiffPositionAnchoringEndToEndTest {
         CreateReviewResult result = reviewService.createReview(command);
         assertThat(result.deduplicated()).isFalse();
         Review review = reviewRepository.findById(result.reviewId()).orElseThrow();
+        // This fixture starts after the introduction has been confirmed; delivery is tested separately.
+        notificationRepository.findAll().stream().filter(n -> result.reviewId().equals(n.getReviewId())).forEach(n -> {
+            n.setStatus(com.review.gateway.model.enums.NotificationStatus.SENT);
+            notificationRepository.saveAndFlush(n);
+        });
         review.setStatus(ReviewStatus.COMPLETED);
         reviewRepository.saveAndFlush(review);
         return review;

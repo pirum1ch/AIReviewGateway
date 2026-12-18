@@ -90,7 +90,7 @@ class ReviewServiceAdditionalTest {
                 reviewJobRepository, reviewCommentRepository, reviewPromptSectionRepository, deduplicationService,
                 diffSizeValidator, diffChunker, chunkContextRenderer, promptManager, eventService, stateMachine,
                 jobStateMachine, new StructuredPathValidator(), new com.review.gateway.config.GatewayProperties(),
-                entityManager, transactionManager);
+                entityManager, transactionManager, org.mockito.Mockito.mock(PromptNotificationService.class));
     }
 
     @ParameterizedTest

@@ -72,6 +72,7 @@ public class ReviewService {
      */
     private static final Set<String> CHUNK_AWARE_PROMPT_VERSIONS = Set.of("v2", "v3");
 
+    private final PromptNotificationService notifications;
     private final ReviewRepository reviewRepository;
     private final ReviewInputRepository reviewInputRepository;
     private final ReviewChunkRepository reviewChunkRepository;
@@ -108,7 +109,8 @@ public class ReviewService {
                           StructuredPathValidator structuredPathValidator,
                           GatewayProperties properties,
                           EntityManager entityManager,
-                          PlatformTransactionManager transactionManager) {
+                          PlatformTransactionManager transactionManager, PromptNotificationService notifications) {
+        this.notifications = notifications;
         this.reviewRepository = reviewRepository;
         this.reviewInputRepository = reviewInputRepository;
         this.reviewChunkRepository = reviewChunkRepository;
@@ -160,7 +162,18 @@ public class ReviewService {
 
         // Never inside a DB transaction (architecture §3): a GitLab HTTP call must never hold a Hikari
         // connection or a row lock.
-        PromptManager.PromptResolution promptResolution = promptManager.resolve(command.projectId());
+        PromptManager.PromptResolution promptResolution;
+        try {
+            promptResolution = promptManager.resolve(command.projectId());
+        } catch (RuntimeException failure) {
+            String code = PromptNotificationText.errorCode(failure);
+            String fingerprint = java.util.Arrays.stream(failure.getSuppressed())
+                    .filter(PromptManager.FailureFingerprint.class::isInstance)
+                    .map(PromptManager.FailureFingerprint.class::cast)
+                    .map(PromptManager.FailureFingerprint::fingerprint).findFirst().orElse("unresolved");
+            if (code != null) notifyPromptFailure(command, code, fingerprint);
+            throw failure;
+        }
 
         // F-SRO-03: the answer reserve must size BOTH this pre-chunking prompt-fits check and
         // DiffChunker.split's runtime chunk budget below -- computed once, before either call, so they
@@ -170,7 +183,14 @@ public class ReviewService {
         // and structured (v3) responses -- no branch needed.
         boolean structured = StructuredOutputSupport.isStructured(command.promptVersion());
         int answerReserveTokens = properties.getDiff().getAnswerReserve();
-        diffSizeValidator.assertPromptFits(promptResolution.estimatedTokens(), answerReserveTokens);
+        try {
+            diffSizeValidator.assertPromptFits(promptResolution.estimatedTokens(), answerReserveTokens);
+        } catch (RuntimeException failure) {
+            notifyPromptFailure(command, "PROMPT_TOO_LARGE", PromptNotificationService.sha256(
+                    promptResolution.sections().stream().map(PromptAssembler.AssembledSection::contentSha256)
+                            .collect(java.util.stream.Collectors.joining("/"))));
+            throw failure;
+        }
 
         int maxFilesPerChunk = structured ? properties.getStructured().getMaxFilesPerChunk() : 0;
         DiffChunker.ChunkPlan plan = diffChunker.split(command.diff(), promptResolution.estimatedTokens(), maxFilesPerChunk);
@@ -195,6 +215,15 @@ public class ReviewService {
                             command.projectId(), command.mergeRequestId(), command.headSha())
                     .orElseThrow(() -> race);
             return toResult(winner, true);
+        }
+    }
+
+    private void notifyPromptFailure(CreateReviewCommand command, String code, String fingerprint) {
+        try {
+            notifications.writeError(command.projectId(), command.mergeRequestId(), command.headSha(), code,
+                    fingerprint, PromptNotificationText.error(code));
+        } catch (RuntimeException unavailable) {
+            log.warn("Could not persist prompt rejection notification: {}", unavailable.getClass().getSimpleName());
         }
     }
 
@@ -417,6 +446,8 @@ public class ReviewService {
         reviewInputRepository.save(input);
 
         persistPromptSections(saved.getId(), promptResolution);
+        notifications.writeStart(saved.getId(), command.projectId(), command.mergeRequestId(),
+                command.headSha(), PromptNotificationText.start(promptResolution, command.projectId()));
 
         int chunkCount = plan.chunks().size();
         List<ReviewChunk> persistedChunks = new ArrayList<>();

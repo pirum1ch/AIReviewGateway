@@ -42,6 +42,8 @@ class RetryManagerTest extends AbstractPostgresIntegrationTest {
 
     @Autowired
     private ReviewRepository reviewRepository;
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.review.gateway.repository.ReviewPromptNotificationRepository notificationRepository;
     @Autowired
     private ReviewJobRepository reviewJobRepository;
     @Autowired
@@ -59,6 +61,7 @@ class RetryManagerTest extends AbstractPostgresIntegrationTest {
 
     @AfterEach
     void cleanUpCommittedRows() {
+        notificationRepository.deleteAll();
         reviewRepository.deleteAll();
         backendRepository.deleteAll();
     }

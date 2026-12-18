@@ -118,6 +118,20 @@ public class GlobalExceptionHandler {
                 .body(new ErrorResponse("PROMPT_RESOLUTION_FAILED", "Failed to resolve one or more prompt sources"));
     }
 
+    @ExceptionHandler(com.review.gateway.exception.PromptConfigInvalidException.class)
+    public ResponseEntity<ErrorResponse> handlePromptConfigInvalid(
+            com.review.gateway.exception.PromptConfigInvalidException ex) {
+        return ResponseEntity.status(HttpStatus.UNPROCESSABLE_ENTITY)
+                .body(new ErrorResponse("PROMPT_CONFIG_INVALID", "Invalid project prompt configuration"));
+    }
+
+    @ExceptionHandler(com.review.gateway.exception.PromptRequiredSectionMissingException.class)
+    public ResponseEntity<ErrorResponse> handlePromptRequiredSectionMissing(
+            com.review.gateway.exception.PromptRequiredSectionMissingException ex) {
+        return ResponseEntity.status(HttpStatus.UNPROCESSABLE_ENTITY)
+                .body(new ErrorResponse("PROMPT_REQUIRED_SECTION_MISSING", "Required prompt sections are missing"));
+    }
+
     @ExceptionHandler(PromptSourceMissingException.class)
     public ResponseEntity<ErrorResponse> handlePromptSourceMissing(PromptSourceMissingException ex) {
         return ResponseEntity.status(HttpStatus.UNPROCESSABLE_ENTITY)

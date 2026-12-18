@@ -94,6 +94,7 @@ class PromptManagerTest {
 
     @Test
     void successfulResolutionProducesRepoModeWithFourSections() {
+        localPair();
         properties.getPrompt().getProject().setEnabled(true);
         when(gitLabClient.resolveCommitSha("platform/ai-review-prompts", "main")).thenReturn("corpsha");
         when(gitLabClient.fetchRawFile("platform/ai-review-prompts", "prompts/base.md", "corpsha", 262144))
@@ -102,9 +103,9 @@ class PromptManagerTest {
                 .thenReturn(Optional.of("corporate rules content"));
         when(gitLabClient.resolveDefaultBranch("1042")).thenReturn("main");
         when(gitLabClient.resolveDefaultBranchCommitSha("1042", "main")).thenReturn("projsha");
-        when(gitLabClient.fetchRawFile("1042", ".ai-review/architecture.md", "projsha", 262144))
+        when(gitLabClient.fetchRawFile("1042", ".airg-prompts/architecture.md", "projsha", 262144))
                 .thenReturn(Optional.of("project architecture doc"));
-        when(gitLabClient.fetchRawFile("1042", ".ai-review/code-rules.md", "projsha", 262144))
+        when(gitLabClient.fetchRawFile("1042", ".airg-prompts/code-rules.md", "projsha", 262144))
                 .thenReturn(Optional.of("project code rules doc"));
 
         PromptManager.PromptResolution result = manager.resolve(1042L);
@@ -164,57 +165,27 @@ class PromptManagerTest {
     }
 
     @Test
-    void oversizedOptionalBundleRulesDegradeToSystemOnly() {
+    void oversizedMandatoryRulesNeverDropped() {
+        localPair();
         properties.getPrompt().getErrorHandling().setOnError("SKIP_OPTIONAL");
         properties.getPrompt().getLimits().setMaxSystemPromptTokens(100);
-        properties.getPrompt().getProject().setEnabled(false);
-        when(gitLabClient.fetchRawFile("1042", ".airg-prompts/system.md", "projsha", 262144))
-                .thenReturn(Optional.of("repository base"));
         when(gitLabClient.fetchRawFile("1042", ".airg-prompts/review-rules.md", "projsha", 262144))
                 .thenReturn(Optional.of("rule ".repeat(1000)));
-
-        PromptManager.PromptResolution result = manager.resolve(1042L);
-
-        assertThat(result.degraded()).isTrue();
-        assertThat(result.sections()).extracting(PromptAssembler.AssembledSection::status)
-                .containsExactly(PromptSectionStatus.PRESENT, PromptSectionStatus.ABSENT);
-        assertThat(result.inRepoOverriddenKinds()).containsExactly(PromptSectionKind.CORPORATE_BASE);
-        verify(gitLabClient, never()).fetchRawFile(eq("1042"), eq(".airg-prompts/architecture.md"), any(), anyInt());
-        verify(gitLabClient, never()).resolveCommitSha(eq("platform/ai-review-prompts"), any());
+        assertThatThrownBy(() -> manager.resolve(1042L))
+                .isInstanceOf(com.review.gateway.exception.PromptTooLargeException.class);
     }
 
     // ---- PMR-11: explicit override path 404 vs default path 404 ----
 
     @Test
-    void explicitOverridePathNotFoundIsRecordedInExplicitPathsMissing() {
-        GatewayProperties.Prompt.Project.Override override = new GatewayProperties.Prompt.Project.Override();
-        override.setProject("1042");
-        override.setRef("main");
-        override.setArchitecturePath("typo-architecture.md");
-        override.setCodeRulesPath("code-rules.md");
-        properties.getPrompt().getProject().getOverrides().put("1042", override);
-        manager = new PromptManager(properties, gitLabClient, new PromptSourceResolver(properties),
-                new PromptAssembler(properties, new DiffSizeValidator(properties)), new TextSanitizer());
-
-        when(gitLabClient.resolveCommitSha("platform/ai-review-prompts", "main")).thenReturn("corpsha");
-        when(gitLabClient.fetchRawFile("platform/ai-review-prompts", "prompts/base.md", "corpsha", 262144))
-                .thenReturn(Optional.of("corporate base"));
-        when(gitLabClient.fetchRawFile("platform/ai-review-prompts", "prompts/rules.md", "corpsha", 262144))
-                .thenReturn(Optional.of("corporate rules"));
-        when(gitLabClient.resolveCommitSha("1042", "main")).thenReturn("explicitsha");
-        when(gitLabClient.fetchRawFile("1042", "typo-architecture.md", "explicitsha", 262144))
-                .thenReturn(Optional.empty());
-        when(gitLabClient.fetchRawFile("1042", "code-rules.md", "explicitsha", 262144))
-                .thenReturn(Optional.of("code rules content"));
-
-        PromptManager.PromptResolution result = manager.resolve(1042L);
-
-        assertThat(result.explicitPathsMissing()).containsExactly(PromptSectionKind.PROJECT_ARCHITECTURE);
-        // The default branch is resolved once for the repository probes. The override uses its pinned ref.
-        verify(gitLabClient).resolveDefaultBranch("1042");
-        var archSection = result.sections().stream()
-                .filter(s -> s.kind() == PromptSectionKind.PROJECT_ARCHITECTURE).findFirst().orElseThrow();
-        assertThat(archSection.status()).isEqualTo(PromptSectionStatus.ABSENT);
+    void explicitExternalOptionalMissingAlwaysFails() {
+        localPair();
+        properties.getPrompt().getErrorHandling().setOnError("SKIP_OPTIONAL");
+        when(gitLabClient.fetchRawFile("1042", ".env-rev", "projsha", 8192))
+                .thenReturn(Optional.of("PROMPT_PROJECT=77\nPROMPT_REF=main\nPROMPT_ARCHITECTURE_PATH=missing.md"));
+        when(gitLabClient.resolveProjectId("77")).thenReturn(77L);
+        when(gitLabClient.resolveCommitSha("77", "main")).thenReturn("externalsha");
+        assertThatThrownBy(() -> manager.resolve(1042L)).isInstanceOf(PromptSourceMissingException.class);
     }
 
     @Test
@@ -227,9 +198,9 @@ class PromptManagerTest {
                 .thenReturn(Optional.of("corporate rules"));
         when(gitLabClient.resolveDefaultBranch("1042")).thenReturn("main");
         when(gitLabClient.resolveDefaultBranchCommitSha("1042", "main")).thenReturn("projsha");
-        when(gitLabClient.fetchRawFile("1042", ".ai-review/architecture.md", "projsha", 262144))
+        when(gitLabClient.fetchRawFile("1042", ".airg-prompts/architecture.md", "projsha", 262144))
                 .thenReturn(Optional.empty());
-        when(gitLabClient.fetchRawFile("1042", ".ai-review/code-rules.md", "projsha", 262144))
+        when(gitLabClient.fetchRawFile("1042", ".airg-prompts/code-rules.md", "projsha", 262144))
                 .thenReturn(Optional.empty());
 
         PromptManager.PromptResolution result = manager.resolve(1042L);
@@ -254,20 +225,12 @@ class PromptManagerTest {
     }
 
     @Test
-    void projectSourceFailureWithSkipOptionalDegradesInsteadOfFailing() {
+    void optionalNetworkFailureAlwaysFails() {
+        localPair();
         properties.getPrompt().getErrorHandling().setOnError("SKIP_OPTIONAL");
-        when(gitLabClient.resolveCommitSha("platform/ai-review-prompts", "main")).thenReturn("corpsha");
-        when(gitLabClient.fetchRawFile("platform/ai-review-prompts", "prompts/base.md", "corpsha", 262144))
-                .thenReturn(Optional.of("corporate base"));
-        when(gitLabClient.fetchRawFile("platform/ai-review-prompts", "prompts/rules.md", "corpsha", 262144))
-                .thenReturn(Optional.of("corporate rules"));
-        when(gitLabClient.fetchRawFile("1042", ".ai-review/architecture.md", "projsha", 262144)).thenThrow(new PromptSourceUnavailableException("down"));
-
-        PromptManager.PromptResolution result = manager.resolve(1042L);
-
-        assertThat(result.mode()).isEqualTo(PromptBundleMode.REPO);
-        assertThat(result.degraded()).isTrue();
-        assertThat(result.sections()).hasSize(2); // corporate only
+        when(gitLabClient.fetchRawFile("1042", ".airg-prompts/architecture.md", "projsha", 262144))
+                .thenThrow(new PromptSourceUnavailableException("down"));
+        assertThatThrownBy(() -> manager.resolve(1042L)).isInstanceOf(PromptSourceUnavailableException.class);
     }
 
     /**
@@ -282,6 +245,7 @@ class PromptManagerTest {
      */
     @Test
     void invalidOptionalProjectSectionIsSkippedUnderSkipOptional() {
+        localPair();
         properties.getPrompt().getErrorHandling().setOnError("SKIP_OPTIONAL");
         when(gitLabClient.resolveCommitSha("platform/ai-review-prompts", "main")).thenReturn("corpsha");
         when(gitLabClient.fetchRawFile("platform/ai-review-prompts", "prompts/base.md", "corpsha", 262144))
@@ -290,19 +254,20 @@ class PromptManagerTest {
                 .thenReturn(Optional.of("corporate rules"));
         when(gitLabClient.resolveDefaultBranch("1042")).thenReturn("main");
         when(gitLabClient.resolveDefaultBranchCommitSha("1042", "main")).thenReturn("projsha");
-        when(gitLabClient.fetchRawFile("1042", ".ai-review/architecture.md", "projsha", 262144))
+        when(gitLabClient.fetchRawFile("1042", ".airg-prompts/architecture.md", "projsha", 262144))
                 .thenThrow(new PromptSourceInvalidException("Prompt source file exceeds max-file-bytes"));
 
         PromptManager.PromptResolution result = manager.resolve(1042L);
 
         assertThat(result.mode()).isEqualTo(PromptBundleMode.REPO);
         assertThat(result.degraded()).isTrue();
-        assertThat(result.sections()).hasSize(2); // corporate only -- the review still runs, under the rulebook
+        assertThat(result.sections().stream().filter(section -> section.status() == PromptSectionStatus.PRESENT)).hasSize(2);
     }
 
     /** The other half of the same fix: with the default {@code on-error=FAIL} it must still fail hard. */
     @Test
     void invalidOptionalProjectSectionStillFailsHardUnderFail() {
+        localPair();
         properties.getPrompt().getErrorHandling().setOnError("FAIL");
         when(gitLabClient.resolveCommitSha("platform/ai-review-prompts", "main")).thenReturn("corpsha");
         when(gitLabClient.fetchRawFile("platform/ai-review-prompts", "prompts/base.md", "corpsha", 262144))
@@ -311,7 +276,7 @@ class PromptManagerTest {
                 .thenReturn(Optional.of("corporate rules"));
         when(gitLabClient.resolveDefaultBranch("1042")).thenReturn("main");
         when(gitLabClient.resolveDefaultBranchCommitSha("1042", "main")).thenReturn("projsha");
-        when(gitLabClient.fetchRawFile("1042", ".ai-review/architecture.md", "projsha", 262144))
+        when(gitLabClient.fetchRawFile("1042", ".airg-prompts/architecture.md", "projsha", 262144))
                 .thenThrow(new PromptSourceInvalidException("Prompt source file contains a NUL byte"));
 
         assertThatThrownBy(() -> manager.resolve(1042L)).isInstanceOf(PromptSourceInvalidException.class);
@@ -344,8 +309,9 @@ class PromptManagerTest {
      */
     @Test
     void oversizedOptionalProjectSectionDegradesUnderSkipOptional() {
+        localPair();
         properties.getPrompt().getErrorHandling().setOnError("SKIP_OPTIONAL");
-        properties.getPrompt().getLimits().setMaxSystemPromptTokens(20); // corp-only ~8 tokens; +project overflows
+        properties.getPrompt().getLimits().setMaxSystemPromptTokens(200); // corp-only ~8 tokens; +project overflows
         when(gitLabClient.resolveCommitSha("platform/ai-review-prompts", "main")).thenReturn("corpsha");
         when(gitLabClient.fetchRawFile("platform/ai-review-prompts", "prompts/base.md", "corpsha", 262144))
                 .thenReturn(Optional.of("corporate base"));
@@ -353,24 +319,25 @@ class PromptManagerTest {
                 .thenReturn(Optional.of("corporate rules"));
         when(gitLabClient.resolveDefaultBranch("1042")).thenReturn("main");
         when(gitLabClient.resolveDefaultBranchCommitSha("1042", "main")).thenReturn("projsha");
-        when(gitLabClient.fetchRawFile("1042", ".ai-review/architecture.md", "projsha", 262144))
-                .thenReturn(Optional.of("x".repeat(500))); // comfortably over max-file-bytes-independent token cap
-        when(gitLabClient.fetchRawFile("1042", ".ai-review/code-rules.md", "projsha", 262144))
+        when(gitLabClient.fetchRawFile("1042", ".airg-prompts/architecture.md", "projsha", 262144))
+                .thenReturn(Optional.of("x".repeat(5000))); // comfortably over max-file-bytes-independent token cap
+        when(gitLabClient.fetchRawFile("1042", ".airg-prompts/code-rules.md", "projsha", 262144))
                 .thenReturn(Optional.empty());
 
         PromptManager.PromptResolution result = manager.resolve(1042L);
 
         assertThat(result.mode()).isEqualTo(PromptBundleMode.REPO);
         assertThat(result.degraded()).isTrue();
-        assertThat(result.sections()).hasSize(2); // corporate only -- the review still runs, under the rulebook
+        assertThat(result.sections().stream().filter(section -> section.status() == PromptSectionStatus.PRESENT)).hasSize(2);
         assertThat(result.explicitPathsMissing()).isEmpty();
     }
 
     /** The other half of the same fix: with the default {@code on-error=FAIL} it must still 422 hard. */
     @Test
     void oversizedOptionalProjectSectionStillFailsHardUnderFail() {
+        localPair();
         properties.getPrompt().getErrorHandling().setOnError("FAIL");
-        properties.getPrompt().getLimits().setMaxSystemPromptTokens(20);
+        properties.getPrompt().getLimits().setMaxSystemPromptTokens(200);
         when(gitLabClient.resolveCommitSha("platform/ai-review-prompts", "main")).thenReturn("corpsha");
         when(gitLabClient.fetchRawFile("platform/ai-review-prompts", "prompts/base.md", "corpsha", 262144))
                 .thenReturn(Optional.of("corporate base"));
@@ -378,9 +345,9 @@ class PromptManagerTest {
                 .thenReturn(Optional.of("corporate rules"));
         when(gitLabClient.resolveDefaultBranch("1042")).thenReturn("main");
         when(gitLabClient.resolveDefaultBranchCommitSha("1042", "main")).thenReturn("projsha");
-        when(gitLabClient.fetchRawFile("1042", ".ai-review/architecture.md", "projsha", 262144))
-                .thenReturn(Optional.of("x".repeat(500)));
-        when(gitLabClient.fetchRawFile("1042", ".ai-review/code-rules.md", "projsha", 262144))
+        when(gitLabClient.fetchRawFile("1042", ".airg-prompts/architecture.md", "projsha", 262144))
+                .thenReturn(Optional.of("x".repeat(5000)));
+        when(gitLabClient.fetchRawFile("1042", ".airg-prompts/code-rules.md", "projsha", 262144))
                 .thenReturn(Optional.empty());
 
         assertThatThrownBy(() -> manager.resolve(1042L))
@@ -414,6 +381,7 @@ class PromptManagerTest {
      */
     @Test
     void oversizedCorporateContentAloneAlwaysFailsEvenWhenAProjectSectionIsAlsoPresent() {
+        localPair();
         properties.getPrompt().getErrorHandling().setOnError("SKIP_OPTIONAL");
         properties.getPrompt().getLimits().setMaxSystemPromptTokens(1); // corp-only alone already overflows this
         when(gitLabClient.resolveCommitSha("platform/ai-review-prompts", "main")).thenReturn("corpsha");
@@ -423,9 +391,9 @@ class PromptManagerTest {
                 .thenReturn(Optional.of("corporate rules"));
         when(gitLabClient.resolveDefaultBranch("1042")).thenReturn("main");
         when(gitLabClient.resolveDefaultBranchCommitSha("1042", "main")).thenReturn("projsha");
-        when(gitLabClient.fetchRawFile("1042", ".ai-review/architecture.md", "projsha", 262144))
+        when(gitLabClient.fetchRawFile("1042", ".airg-prompts/architecture.md", "projsha", 262144))
                 .thenReturn(Optional.of("small"));
-        when(gitLabClient.fetchRawFile("1042", ".ai-review/code-rules.md", "projsha", 262144))
+        when(gitLabClient.fetchRawFile("1042", ".airg-prompts/code-rules.md", "projsha", 262144))
                 .thenReturn(Optional.empty());
 
         assertThatThrownBy(() -> manager.resolve(1042L))
@@ -477,5 +445,26 @@ class PromptManagerTest {
         when(gitLabClient.resolveCommitSha("platform/ai-review-prompts", "main"))
                 .thenThrow(new PromptSourceUnavailableException("cause A"));
         assertThatThrownBy(() -> manager.resolve(1042L)).isInstanceOf(PromptSourceUnavailableException.class);
+    }
+    @Test
+    void changedExternalCommitChangesFailureFingerprint() {
+        when(gitLabClient.fetchRawFile("1042", ".env-rev", "projsha", 8192))
+                .thenReturn(Optional.of("PROMPT_PROJECT=77\nPROMPT_REF=main\nPROMPT_SYSTEM_PATH=missing.md"));
+        when(gitLabClient.resolveProjectId("77")).thenReturn(77L);
+        when(gitLabClient.resolveCommitSha("77", "main")).thenReturn("firstsha", "secondsha");
+        RuntimeException first = org.junit.jupiter.api.Assertions.assertThrows(PromptSourceMissingException.class,
+                () -> manager.resolve(1042L));
+        RuntimeException second = org.junit.jupiter.api.Assertions.assertThrows(PromptSourceMissingException.class,
+                () -> manager.resolve(1042L));
+        var firstContext = (PromptManager.FailureFingerprint) first.getSuppressed()[0];
+        var secondContext = (PromptManager.FailureFingerprint) second.getSuppressed()[0];
+        assertThat(firstContext.fingerprint()).isNotEqualTo(secondContext.fingerprint());
+    }
+
+    private void localPair() {
+        when(gitLabClient.fetchRawFile("1042", ".airg-prompts/system.md", "projsha", 262144))
+                .thenReturn(Optional.of("local base"));
+        when(gitLabClient.fetchRawFile("1042", ".airg-prompts/review-rules.md", "projsha", 262144))
+                .thenReturn(Optional.of("local rules"));
     }
 }

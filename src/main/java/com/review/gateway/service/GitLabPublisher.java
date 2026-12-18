@@ -63,6 +63,7 @@ public class GitLabPublisher {
      * "freshness unverifiable", not as a match. */
     private static final Pattern FULL_SHA_PATTERN = Pattern.compile("^[0-9a-f]{40}$");
 
+    private final PromptNotificationService notifications;
     private final ReviewRepository reviewRepository;
     private final ReviewCommentRepository reviewCommentRepository;
     private final ReviewInputRepository reviewInputRepository;
@@ -81,7 +82,8 @@ public class GitLabPublisher {
                             DiffPositionResolver diffPositionResolver,
                             GatewayProperties properties,
                             MetricsCounters metricsCounters,
-                            PlatformTransactionManager transactionManager) {
+                            PlatformTransactionManager transactionManager, PromptNotificationService notifications) {
+        this.notifications = notifications;
         this.reviewRepository = reviewRepository;
         this.reviewCommentRepository = reviewCommentRepository;
         this.reviewInputRepository = reviewInputRepository;
@@ -108,6 +110,19 @@ public class GitLabPublisher {
             log.debug("Skipping publish for reviewId={}: status={} (not COMPLETED)", reviewId, review.getStatus());
             return PublishOutcome.NOT_APPLICABLE;
         }
+
+        if (notifications.startSuperseded(reviewId)) {
+            requiresNewTransactionTemplate.executeWithoutResult(status -> {
+                reviewRepository.findByIdForNoKeyUpdate(reviewId).ifPresent(fresh -> {
+                    if (fresh.getStatus() == ReviewStatus.COMPLETED) {
+                        stateMachine.transition(fresh, ReviewStatus.OBSOLETE, EventType.OBSOLETE,
+                                "MR closed or head changed before introductory note");
+                    }
+                });
+            });
+            return PublishOutcome.NOT_APPLICABLE;
+        }
+        if (!notifications.startConfirmed(reviewId)) return PublishOutcome.PARTIAL;
 
         List<ReviewComment> unpublished = reviewCommentRepository.findByReviewIdAndPublishedAtIsNull(reviewId);
 

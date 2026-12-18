@@ -177,6 +177,11 @@ public interface GitLabClient {
      * @return the GitLab note id, or {@link Optional#empty()} on any failure (best-effert for
      *         notification delivery — the caller retries rather than fails)
      */
+    /** Numeric identity of the write credential, independent of webhook configuration. */
+    Optional<Long> currentWriteUserId();
+    /** Verified MR identity and head using the write credential. Unknown is never absent. */
+    Optional<String> fetchNotificationHead(Long projectId, Long mergeRequestId);
+
     Optional<Long> createMergedNote(Long projectId, Long mergeRequestId, String body);
 
     /**
