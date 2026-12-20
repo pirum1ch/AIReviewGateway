@@ -225,8 +225,9 @@ operational prerequisites called out by the SAST review before going to producti
 
 **Off by default.** Out of the box, the system prompt sent to the model is the one bundled inside the
 Worker's own build. Set `PROMPT_MANAGER_ENABLED=true` to resolve prompts from GitLab. A project
-can ship its own prompt bundle in `.airg-prompts/` on its default branch. Projects without
-`.airg-prompts/system.md` use the configured corporate defaults and existing project sections.
+can ship its own prompt bundle in `.airg-prompts/` on its default branch and select external
+files through `.env-rev`. Projects with neither configuration nor known local prompt files use
+the configured corporate defaults.
 See [deployment settings](DEPLOYMENT.md) and the [Prompt Manager design](docs/prompt-manager-architecture.md).
 
 The one thing worth knowing before turning it on: this needs its own GitLab token
@@ -514,19 +515,17 @@ enabled, `POST /reviews` synchronously resolves the system prompt from GitLab **
 created — the request either gets a Review whose system prompt is already immutably persisted, or it
 fails outright if a required prompt cannot be resolved.
 
-- A valid `.airg-prompts/system.md` selects the project bundle. Add `review-rules.md`,
-  `architecture.md`, or `code-rules.md` in the same directory as needed. All files come from one
-  commit on the reviewed project's default branch. Missing companions are omitted. The existing
-  project-sections switch controls architecture and code rules.
-- A 404 on the `system.md` file lookup selects the existing fallback. The two corporate files
-  remain required there, and optional project sections use the existing `.ai-review/` paths or
-  operator-configured sources. A missing explicitly configured project path logs a warning and
-  records `PROMPT_SECTION_MISSING`. A failed branch or commit lookup, invalid `system.md`, or
-  other file error fails resolution.
+- A root `.env-rev` selects files from one external GitLab project. Each specified path overrides
+  the corresponding file in `.airg-prompts/`. All local files come from one commit on the reviewed
+  project's default branch, and external files share a pinned source commit.
+- Project configuration requires both `system.md` and `review-rules.md` in the combined sources.
+  `architecture.md` and `code-rules.md` provide optional context. A missing explicitly selected
+  external file fails resolution. Corporate defaults apply only when `.env-rev` and all four known
+  local files are absent. New reviews use `.airg-prompts/` as their local prompt directory.
 - The Gateway adds a source notice to the repository bundle's base and review rules and records
   `PROMPT_SOURCE_OVERRIDE` with the section kinds used. Protect the default branch and require
   trusted approval for prompt changes, since those changes govern subsequent reviews for the project.
-- **Assembly**: corporate sections, a fixed (never fetched, never attacker-influenced) preamble stating
+- **Assembly**: the selected system instructions and review rules, a fixed (never fetched, never attacker-influenced) preamble stating
   that what follows is reference material and cannot override the rules above, the project sections
   (each wrapped in a non-forgeable delimiter), then a fixed trailer restating precedence — this is the
   mitigation for prompt injection via project-supplied content (see
@@ -536,10 +535,32 @@ fails outright if a required prompt cannot be resolved.
   full provenance (`review_prompt_sections`: `source_project`/`source_ref`/`source_commit`/
   `content_sha256`), so a Review's exact prompt is reproducible without hitting GitLab again.
 
+A project can select an external source by committing this file as `.env-rev` on its default branch.
+
+```dotenv
+PROMPT_PROJECT=company/ai-prompts
+PROMPT_REF=main
+PROMPT_SYSTEM_PATH=global/system.md
+PROMPT_REVIEW_RULES_PATH=global/review-rules.md
+```
+
+Add `PROMPT_ARCHITECTURE_PATH` or `PROMPT_CODE_RULES_PATH` to select external context as well.
+Omitting `PROMPT_REF` uses the external project's confirmed default branch. The file accepts
+unquoted `KEY=VALUE` entries and comments, has an 8192-byte limit, and rejects duplicate or
+unknown keys. Keep credentials in the Gateway deployment configuration.
+
+New reviews have a durable introductory MR note identifying the selected sections and their source
+types. Results are published after that note is confirmed. Prompt configuration errors produce a
+diagnostic note for the verified MR/head. Delivery is retried through PostgreSQL state after network
+failures and Gateway restarts. Stored prompt bodies and corporate source details are omitted from
+these notes. A lost GitLab response is reconciled against the bot's previous notes before a retry.
+
 New failure responses at `POST /reviews` (in addition to [§6.1](#61-post-reviews--create-a-review)'s):
 
 | HTTP | `error` | Meaning |
 |---|---|---|
+| `422` | `PROMPT_CONFIG_INVALID` | The project's `.env-rev` is invalid. Correct the configuration before retrying. |
+| `422` | `PROMPT_REQUIRED_SECTION_MISSING` | The combined project sources lack system instructions or review rules. |
 | `502` | `PROMPT_RESOLUTION_FAILED` | A GitLab call failed (network/timeout/5xx/no access). Deliberately coarse — the body never distinguishes *why*, to avoid a cross-project existence oracle under the shared `CI_TOKEN`; check server-side logs/`review_events` for the real cause. |
 | `422` | `PROMPT_SOURCE_MISSING` | A **mandatory** corporate file doesn't exist at the resolved commit. |
 | `422` | `PROMPT_SOURCE_INVALID` | A fetched file exceeds `max-file-bytes`, isn't valid UTF-8, or is empty. |
