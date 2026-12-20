@@ -243,6 +243,19 @@ The prompt token's GitLab permissions determine which external projects can be r
 Migrate existing `.ai-review/` files and operator project-source overrides to these sources before
 upgrading. Existing review snapshots remain available for jobs already created.
 
+The selection and asynchronous publication diagrams in [README §6.1b](README.md#61b-prompt-manager-and-system-prompt-assembly)
+describe the runtime behavior. The Worker may complete while the introductory MR notice is being
+delivered. Gateway publishes findings and marks the review `PUBLISHED` only after that notice is
+confirmed, including when there are no findings. Delivery is retried after interruptions; an uncertain
+send is reconciled with GitLab before another attempt. Remote exactly-once delivery is not guaranteed.
+
+Before rollout, verify the read token can access the reviewed, external and fallback projects and the
+publication token can read MR state and notes and create notes. Apply Flyway V8 and grant the Gateway
+role access to `review_prompt_notifications` and its sequence as shown below. Upgrade Gateway instances
+together so older publishers cannot bypass the ordering barrier. For rollback, stop new review intake,
+drain accepted reviews and resolve uncertain notices before returning to an older version. Keep the
+notification table and review snapshots available during recovery.
+
 Upgrade Gateway instances together before enabling project bundles. Before reverting to a
 Gateway build that predates bundles, stop new bundle reviews and drain queued and running
 bundle jobs with the updated Gateway. The older formatter cannot interpret an explicit

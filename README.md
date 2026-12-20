@@ -555,6 +555,49 @@ diagnostic note for the verified MR/head. Delivery is retried through PostgreSQL
 failures and Gateway restarts. Stored prompt bodies and corporate source details are omitted from
 these notes. A lost GitLab response is reconciled against the bot's previous notes before a retry.
 
+The selection and delivery flow is:
+
+```mermaid
+flowchart TD
+    A[Review request] --> B{Prompt Manager enabled?}
+    B -- No --> N[Use Worker template]
+    B -- Yes --> C[Pin reviewed project default branch]
+    C --> D{.env-rev exists?}
+    D -- Yes --> E[Read explicitly selected files from one external project]
+    D -- No --> F[Read known .airg-prompts files]
+    E --> G[Read unspecified sections from .airg-prompts]
+    F --> H{Any project prompt exists?}
+    H -- No --> I[Use Gateway defaults]
+    H -- Yes --> J{System and review rules present?}
+    G --> J
+    J -- No --> K[Reject request and queue diagnostic note]
+    J -- Yes --> L[Assemble and save immutable snapshot]
+    I --> L
+    N --> M[Create review and START notice atomically]
+    L --> M
+    M --> W[Worker executes review]
+    M --> Q[Deliver START asynchronously]
+    Q --> R{Delivery confirmed?}
+    R -- No --> S[Reconcile and retry]
+    S --> Q
+    R -- Yes --> T[Allow result publication]
+    W --> T
+    T --> U[Publish findings and mark PUBLISHED]
+```
+
+The publication barrier applies to every new review, including reviews with no findings. Reviews
+created before notification tracking continue through the existing publication path. The Gateway
+orders its own introductory note before its results for that review; it cannot order messages from
+people, other bots, or other reviews. GitLab and PostgreSQL do not share a transaction, so recovery
+reduces duplicate notes but cannot guarantee exactly-once remote delivery.
+
+An explicitly selected external file must exist, even for an optional section. `SKIP_OPTIONAL` can
+drop automatically discovered local optional context for invalid content or budget limits; a source
+access failure returns an error. When project context is disabled, explicit external architecture or
+code-rules paths are rejected. The read-only prompt token needs access to each selected project on
+the configured GitLab instance. Existing `.ai-review/` and operator project-source overrides are
+not used for new reviews; previously stored snapshots remain usable.
+
 New failure responses at `POST /reviews` (in addition to [§6.1](#61-post-reviews--create-a-review)'s):
 
 | HTTP | `error` | Meaning |
@@ -562,7 +605,7 @@ New failure responses at `POST /reviews` (in addition to [§6.1](#61-post-review
 | `422` | `PROMPT_CONFIG_INVALID` | The project's `.env-rev` is invalid. Correct the configuration before retrying. |
 | `422` | `PROMPT_REQUIRED_SECTION_MISSING` | The combined project sources lack system instructions or review rules. |
 | `502` | `PROMPT_RESOLUTION_FAILED` | A GitLab call failed (network/timeout/5xx/no access). Deliberately coarse — the body never distinguishes *why*, to avoid a cross-project existence oracle under the shared `CI_TOKEN`; check server-side logs/`review_events` for the real cause. |
-| `422` | `PROMPT_SOURCE_MISSING` | A **mandatory** corporate file doesn't exist at the resolved commit. |
+| `422` | `PROMPT_SOURCE_MISSING` | A mandatory corporate file or explicitly selected external file doesn't exist at the resolved commit. |
 | `422` | `PROMPT_SOURCE_INVALID` | A fetched file exceeds `max-file-bytes`, isn't valid UTF-8, or is empty. |
 | `422` | `PROMPT_TOO_LARGE` | The assembled system prompt exceeds `gateway.prompt.limits.max-system-prompt-tokens`, or leaves too little diff budget (`min-diff-budget-tokens`). |
 | `503` | `PROMPT_RESOLUTION_SATURATED` | Too many concurrent resolutions in flight (`max-concurrent-resolutions`); retry shortly — this bounds worst-case load rather than queuing requests indefinitely. |
