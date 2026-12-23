@@ -1,18 +1,24 @@
 package com.review.gateway.service;
 
 import com.review.gateway.config.GatewayProperties;
+import com.review.gateway.dto.PromptConfig;
+import com.review.gateway.exception.PromptConfigInvalidException;
 import com.review.gateway.exception.PromptResolutionSaturatedException;
 import com.review.gateway.exception.PromptSourceInvalidException;
 import com.review.gateway.exception.PromptSourceMissingException;
 import com.review.gateway.exception.PromptSourceUnavailableException;
 import com.review.gateway.exception.PromptTooLargeException;
+import com.review.gateway.model.ReviewPromptSection;
 import com.review.gateway.model.enums.PromptBundleMode;
 import com.review.gateway.model.enums.PromptSectionKind;
+import com.review.gateway.model.enums.PromptSectionStatus;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.Semaphore;
@@ -28,8 +34,7 @@ import java.util.concurrent.Semaphore;
  * ({@code gateway.prompt.limits.max-concurrent-resolutions}) acquired non-blockingly — saturation is an
  * immediate {@link PromptResolutionSaturatedException} (503), never a queued thread — plus a wall-clock
  * deadline ({@code gateway.prompt.total-timeout}) checked between every outbound call, so a slow/hung
- * GitLab cannot silently consume far more than the configured budget across the up to 6 calls one
- * resolve can make.
+ * GitLab cannot silently consume far more than the configured budget across the resolution calls.
  *
  * <p>ponytail: PMR-20 (SHOULD) — a small in-memory, content-addressed cache keyed on
  * {@code (project, path, commitSha)} (immutable by construction, so no staleness risk) is not
@@ -72,15 +77,24 @@ public class PromptManager {
     /**
      * Result of {@link #resolve}: the sections to persist (empty for {@link PromptBundleMode#NONE}),
      * the aggregate token estimate, whether project-section resolution was degraded (skipped due to
-     * {@code on-error=SKIP_OPTIONAL}), and the explicitly-configured-override paths that were looked up
-     * and not found (PMR-11 — {@code ReviewService} emits one {@code PROMPT_SECTION_MISSING} event per
-     * entry, once the Review row exists to attribute it to).
+     * {@code on-error=SKIP_OPTIONAL}), the explicitly-configured-override paths that were looked up and
+     * not found (PMR-11 — {@code ReviewService} emits one {@code PROMPT_SECTION_MISSING} event per
+     * entry, once the Review row exists to attribute it to), and the repository bundle sections included in the resolved prompt (PMR-34 — {@code ReviewService} emits one
+     * {@code PROMPT_SOURCE_OVERRIDE} event when this list is non-empty).
      */
     public record PromptResolution(PromptBundleMode mode, List<PromptAssembler.AssembledSection> sections,
-                                    int estimatedTokens, boolean degraded, List<PromptSectionKind> explicitPathsMissing) {
+                                    int estimatedTokens, boolean degraded, List<PromptSectionKind> explicitPathsMissing,
+                                    List<PromptSectionKind> inRepoOverriddenKinds, String sourceMode) {
+        public PromptResolution(PromptBundleMode mode, List<PromptAssembler.AssembledSection> sections,
+                int estimatedTokens, boolean degraded, List<PromptSectionKind> explicitPathsMissing,
+                List<PromptSectionKind> inRepoOverriddenKinds) {
+            this(mode, sections, estimatedTokens, degraded, explicitPathsMissing, inRepoOverriddenKinds,
+                    mode == PromptBundleMode.NONE ? "NONE" : inRepoOverriddenKinds.isEmpty() ? "DEFAULT" : "LOCAL");
+        }
+
 
         public static PromptResolution none() {
-            return new PromptResolution(PromptBundleMode.NONE, List.of(), 0, false, List.of());
+            return new PromptResolution(PromptBundleMode.NONE, List.of(), 0, false, List.of(), List.of());
         }
     }
 
@@ -100,157 +114,154 @@ public class PromptManager {
         }
     }
 
+    private static final PromptSectionKind[] KINDS = {PromptSectionKind.CORPORATE_BASE,
+            PromptSectionKind.CORPORATE_REVIEW_RULES, PromptSectionKind.PROJECT_ARCHITECTURE,
+            PromptSectionKind.PROJECT_CODE_RULES};
+    private static final String[] PATHS = {".airg-prompts/system.md", ".airg-prompts/review-rules.md",
+            ".airg-prompts/architecture.md", ".airg-prompts/code-rules.md"};
+
+    public static final class FailureFingerprint extends RuntimeException {
+        private final String fingerprint;
+        private FailureFingerprint(String fingerprint) {
+            super("Prompt resolution context", null, false, false);
+            this.fingerprint = fingerprint;
+        }
+        public String fingerprint() { return fingerprint; }
+    }
+
     private PromptResolution doResolve(Long reviewedProjectId, Instant deadline) {
-        PromptSourceResolver.CorporateSource corp = sourceResolver.corporate();
+        String[] context = {"unresolved"};
+        try {
+            return resolveSources(reviewedProjectId, deadline, context);
+        } catch (RuntimeException failure) {
+            failure.addSuppressed(new FailureFingerprint(context[0]));
+            throw failure;
+        }
+    }
 
+    private PromptResolution resolveSources(Long reviewedProjectId, Instant deadline, String[] context) {
+        String project = reviewedProjectId.toString();
         checkDeadline(deadline);
-        String corpSha = gitLabClient.resolveCommitSha(corp.project(), corp.ref());
-
+        String ref = gitLabClient.resolveDefaultBranch(project);
         checkDeadline(deadline);
-        String corpBaseRaw = gitLabClient.fetchRawFile(corp.project(), corp.basePromptPath(), corpSha, maxFileBytes())
-                .orElseThrow(() -> new PromptSourceMissingException(
-                        "Mandatory corporate prompt source is missing: base-prompt-path"));
-
-        checkDeadline(deadline);
-        String corpRulesRaw = gitLabClient.fetchRawFile(corp.project(), corp.reviewRulesPath(), corpSha, maxFileBytes())
-                .orElseThrow(() -> new PromptSourceMissingException(
-                        "Mandatory corporate prompt source is missing: review-rules-path"));
-
-        PromptAssembler.SectionCandidate corpBaseCandidate = new PromptAssembler.SectionCandidate(
-                PromptSectionKind.CORPORATE_BASE, true, textSanitizer.sanitizeSectionText(corpBaseRaw),
-                corp.project(), corp.basePromptPath(), corp.ref(), corpSha);
-        PromptAssembler.SectionCandidate corpRulesCandidate = new PromptAssembler.SectionCandidate(
-                PromptSectionKind.CORPORATE_REVIEW_RULES, true, textSanitizer.sanitizeSectionText(corpRulesRaw),
-                corp.project(), corp.reviewRulesPath(), corp.ref(), corpSha);
-
-        PromptAssembler.SectionCandidate projectArchitecture = null;
-        PromptAssembler.SectionCandidate projectCodeRules = null;
-        boolean degraded = false;
-        List<PromptSectionKind> explicitPathsMissing = new java.util.ArrayList<>();
-
-        Optional<PromptSourceResolver.ProjectSource> projectSourceOpt = sourceResolver.project(reviewedProjectId);
-        if (projectSourceOpt.isPresent()) {
-            PromptSourceResolver.ProjectSource proj = projectSourceOpt.get();
-            try {
+        String sha = gitLabClient.resolveDefaultBranchCommitSha(project, ref);
+        context[0] = sha;
+        Optional<String> manifest;
+        try {
+            checkDeadline(deadline);
+            manifest = gitLabClient.fetchRawFile(project, ".env-rev", sha, PromptConfigParser.MAX_BYTES);
+        } catch (PromptSourceInvalidException invalid) {
+            throw new PromptConfigInvalidException("Invalid project prompt configuration");
+        }
+        PromptConfig config = manifest.map(raw -> new PromptConfigParser().parse(raw.getBytes(StandardCharsets.UTF_8)))
+                .orElse(null);
+        String[] externalPaths = config == null ? new String[]{"", "", "", ""}
+                : new String[]{config.systemPath(), config.reviewRulesPath(), config.architecturePath(), config.codeRulesPath()};
+        String externalProject = null;
+        String externalRef = null;
+        String externalSha = null;
+        boolean contextEnabled = properties.getPrompt().getProject().isEnabled();
+        if (config != null) {
+            if (!contextEnabled && (!externalPaths[2].isEmpty() || !externalPaths[3].isEmpty())) {
+                throw new PromptConfigInvalidException("Explicit context conflicts with disabled project sections");
+            }
+            checkDeadline(deadline);
+            Long externalId = gitLabClient.resolveProjectId(config.promptProject());
+            if (externalId == null || externalId <= 0) throw new PromptSourceUnavailableException("Invalid source project");
+            if (externalId.equals(reviewedProjectId)) throw new PromptConfigInvalidException("External source must be a different project");
+            externalProject = externalId.toString();
+            externalRef = config.promptRef();
+            if (externalRef.isEmpty()) {
                 checkDeadline(deadline);
-                String ref = proj.explicitRef() != null ? proj.explicitRef() : gitLabClient.resolveDefaultBranch(proj.project());
-
+                externalRef = gitLabClient.resolveDefaultBranch(externalProject);
                 checkDeadline(deadline);
-                String projSha = gitLabClient.resolveCommitSha(proj.project(), ref);
-
+                externalSha = gitLabClient.resolveDefaultBranchCommitSha(externalProject, externalRef);
+            } else {
                 checkDeadline(deadline);
-                projectArchitecture = fetchOptionalSection(PromptSectionKind.PROJECT_ARCHITECTURE, proj.project(),
-                        proj.architecturePath(), ref, projSha, proj.architecturePathExplicit(), explicitPathsMissing);
-
-                checkDeadline(deadline);
-                projectCodeRules = fetchOptionalSection(PromptSectionKind.PROJECT_CODE_RULES, proj.project(),
-                        proj.codeRulesPath(), ref, projSha, proj.codeRulesPathExplicit(), explicitPathsMissing);
-            } catch (PromptSourceUnavailableException | PromptSourceInvalidException projectFailure) {
-                // F-PM-01: BOTH failure classes are "a project-section error" per architecture §3 step 4c
-                // ("other error => FAIL or SKIP_OPTIONAL per config"). Catching only
-                // PromptSourceUnavailableException made `on-error=SKIP_OPTIONAL` a no-op for the entire
-                // PromptSourceInvalidException family (file over max-file-bytes, invalid UTF-8, NUL byte,
-                // empty file) -- an *optional* project section could then hard-fail POST /reviews with a
-                // 422 regardless of how the operator configured error handling, and any developer able to
-                // land such a file on their project's default branch could keep AI review permanently
-                // un-runnable for that project with no operator escape hatch. Corporate (mandatory)
-                // sections are unaffected: they are fetched above this try block and always fail hard.
-                if (ON_ERROR_SKIP_OPTIONAL.equals(properties.getPrompt().getErrorHandling().getOnError())) {
-                    log.warn("Project prompt source unusable; skipping optional PROJECT_* sections "
-                            + "(prompt_degraded=true): {}", projectFailure.getClass().getSimpleName());
-                    degraded = true;
-                    projectArchitecture = null;
-                    projectCodeRules = null;
-                    explicitPathsMissing.clear();
-                } else {
-                    throw projectFailure;
-                }
+                externalSha = gitLabClient.resolveCommitSha(externalProject, externalRef);
             }
         }
-
+        if (externalSha != null) context[0] += "/external/" + externalSha;
+        var candidates = new PromptAssembler.SectionCandidate[4];
+        boolean projectMode = config != null;
+        boolean degraded = false;
+        boolean skipOptional = ON_ERROR_SKIP_OPTIONAL.equals(properties.getPrompt().getErrorHandling().getOnError());
+        for (int i = 0; i < KINDS.length; i++) {
+            boolean explicit = !externalPaths[i].isEmpty();
+            String selectedProject = explicit ? externalProject : project;
+            String selectedRef = explicit ? externalRef : ref;
+            String selectedSha = explicit ? externalSha : sha;
+            String path = explicit ? externalPaths[i] : PATHS[i];
+            Optional<String> raw;
+            checkDeadline(deadline);
+            try {
+                raw = gitLabClient.fetchRawFile(selectedProject, path, selectedSha, maxFileBytes());
+                projectMode |= raw.isPresent();
+                if (explicit && raw.isEmpty()) throw new PromptSourceMissingException("Explicit prompt source missing: " + KINDS[i]);
+                String content = raw.isPresent() ? textSanitizer.sanitizeSectionText(raw.orElseThrow()) : null;
+                if (content != null && content.isBlank()) throw new PromptSourceInvalidException("Prompt section is empty after sanitization");
+                boolean present = raw.isPresent() && (i < 2 || contextEnabled);
+                candidates[i] = new PromptAssembler.SectionCandidate(KINDS[i], present, present ? content : null,
+                        selectedProject, path, selectedRef, selectedSha, i < 2);
+            } catch (PromptSourceInvalidException invalid) {
+                projectMode = true;
+                if (explicit || i < 2 || !skipOptional) throw invalid;
+                degraded = true;
+                candidates[i] = new PromptAssembler.SectionCandidate(KINDS[i], false, null,
+                        selectedProject, path, selectedRef, selectedSha);
+            }
+        }
+        if (!projectMode) {
+            var corporate = sourceResolver.corporate();
+            checkDeadline(deadline);
+            String corporateSha = gitLabClient.resolveCommitSha(corporate.project(), corporate.ref());
+            context[0] += "/corporate/" + corporateSha;
+            candidates[0] = fetchMandatorySection(KINDS[0], corporate, corporate.basePromptPath(), corporateSha, deadline);
+            candidates[1] = fetchMandatorySection(KINDS[1], corporate, corporate.reviewRulesPath(), corporateSha, deadline);
+        }
+        List<String> missing = new ArrayList<>();
+        for (int i = 0; i < 2; i++) if (!candidates[i].present()) missing.add(KINDS[i].name());
+        if (!missing.isEmpty()) throw new com.review.gateway.exception.PromptRequiredSectionMissingException(
+                "Required prompt sections are missing", missing);
         PromptAssembler.ResolvedSystemPrompt resolved;
         try {
-            resolved = assembler.assemble(corpBaseCandidate, corpRulesCandidate, projectArchitecture, projectCodeRules,
-                    degraded);
+            resolved = assembler.assemble(candidates[0], candidates[1], candidates[2], candidates[3], degraded);
         } catch (PromptTooLargeException tooLarge) {
-            // F-PM-03: an oversized but otherwise-valid *optional* PROJECT_* section must be able to
-            // degrade under on-error=SKIP_OPTIONAL, exactly like a missing/invalid project source above
-            // -- architecture §3 step 4c's "other error => FAIL or SKIP_OPTIONAL per config" did not
-            // originally cover this throw, because it happens after (not inside) that catch's scope, so
-            // a genuinely oversized-but-valid architecture.md/code-rules.md doc could 422 every
-            // POST /reviews for that project with no operator escape hatch, even under SKIP_OPTIONAL.
-            //
-            // Attribution matters: re-assemble corporate-only first. If *that* still throws, the
-            // overflow is attributable to the mandatory CORPORATE_* content itself and must remain a
-            // hard 422 regardless of on-error (PMR-21: never silently truncate the corporate rulebook --
-            // corporate-only overflow is a configuration error, not something SKIP_OPTIONAL exists to
-            // paper over). Only when the corporate-only re-assembly fits do we know the PROJECT_*
-            // sections were the cause, and only then do we drop them and proceed degraded.
-            boolean hadProjectContent = projectArchitecture != null || projectCodeRules != null;
-            if (!hadProjectContent || !ON_ERROR_SKIP_OPTIONAL.equals(properties.getPrompt().getErrorHandling().getOnError())) {
-                throw tooLarge;
+            boolean dropped = false;
+            for (int i = 2; i < 4; i++) {
+                if (skipOptional && externalPaths[i].isEmpty() && candidates[i].present()) {
+                    var previous = candidates[i];
+                    candidates[i] = new PromptAssembler.SectionCandidate(previous.kind(), false, null,
+                            previous.sourceProject(), previous.sourcePath(), previous.sourceRef(), previous.sourceCommit());
+                    dropped = true;
+                }
             }
-            // The WARN is deliberately emitted *after* the corporate-only re-assembly succeeds: if that
-            // re-assembly throws instead, the overflow was attributable to the mandatory corporate
-            // content and this is a hard 422 -- logging "dropping them and proceeding" first would have
-            // described an outcome that never happened, in the one line an operator reads while
-            // diagnosing exactly that failure.
-            resolved = assembler.assemble(corpBaseCandidate, corpRulesCandidate, null, null, true);
-            log.warn("Assembled system prompt exceeds gateway.prompt.limits.max-system-prompt-tokens with "
-                    + "optional PROJECT_* sections included; dropped them and proceeded with the "
-                    + "corporate rulebook only (prompt_degraded=true)");
+            if (!dropped) throw tooLarge;
+            resolved = assembler.assemble(candidates[0], candidates[1], candidates[2], candidates[3], true);
         }
+        List<PromptSectionKind> projectKinds = projectMode ? resolved.sections().stream()
+                .filter(section -> section.status() == PromptSectionStatus.PRESENT)
+                .map(PromptAssembler.AssembledSection::kind).toList() : List.of();
+        boolean localPresent = false;
+        for (int i = 0; i < 4; i++) localPresent |= candidates[i].present() && externalPaths[i].isEmpty();
+        String sourceMode = !projectMode ? "DEFAULT" : config == null ? "LOCAL" : localPresent ? "MIXED" : "EXTERNAL";
         return new PromptResolution(PromptBundleMode.REPO, resolved.sections(), resolved.estimatedTokens(),
-                resolved.degraded(), List.copyOf(explicitPathsMissing));
+                resolved.degraded(), List.of(), projectKinds, sourceMode);
     }
 
-    /**
-     * PMR-11: a 404 on an explicitly-configured override path is recorded (via {@code explicitPathsMissing})
-     * for the caller to WARN + emit a {@code PROMPT_SECTION_MISSING} event on; a 404 on the default path is
-     * normal and silent. Either way an {@code ABSENT} candidate is returned (never {@code null}) — the
-     * absence itself is always positively recorded in {@code review_prompt_sections}.
-     */
-    private PromptAssembler.SectionCandidate fetchOptionalSection(PromptSectionKind kind, String project, String path,
-                                                                    String ref, String commitSha, boolean explicit,
-                                                                    List<PromptSectionKind> explicitPathsMissing) {
-        Optional<String> raw = gitLabClient.fetchRawFile(project, path, commitSha, maxFileBytes());
-        if (raw.isPresent()) {
-            return new PromptAssembler.SectionCandidate(kind, true, textSanitizer.sanitizeSectionText(raw.get()),
-                    project, path, ref, commitSha);
-        }
-        if (explicit) {
-            log.warn("Explicitly-configured prompt source path not found (kind={}, project={}, pathLength={})",
-                    kind, project, path.length());
-            explicitPathsMissing.add(kind);
-        }
-        return new PromptAssembler.SectionCandidate(kind, false, null, project, path, ref, commitSha);
+    private PromptAssembler.SectionCandidate fetchMandatorySection(PromptSectionKind kind,
+            PromptSourceResolver.CorporateSource corporate, String path, String sha, Instant deadline) {
+        checkDeadline(deadline);
+        String raw = gitLabClient.fetchRawFile(corporate.project(), path, sha, maxFileBytes())
+                .orElseThrow(() -> new PromptSourceMissingException("Mandatory prompt source is missing: " + kind));
+        String content = textSanitizer.sanitizeSectionText(raw);
+        if (content.isBlank()) throw new PromptSourceInvalidException("Mandatory prompt section is empty");
+        return new PromptAssembler.SectionCandidate(kind, true, content, corporate.project(), path, corporate.ref(), sha);
     }
 
-    private int maxFileBytes() {
-        return properties.getPrompt().getLimits().getMaxFileBytes();
-    }
+    private int maxFileBytes() { return properties.getPrompt().getLimits().getMaxFileBytes(); }
 
-    /**
-     * ponytail: F-PM-09 (Info) -- a deadline breach here throws the same {@link
-     * PromptSourceUnavailableException} as an ordinary GitLab failure, so it is caught by the same
-     * {@code on-error=SKIP_OPTIONAL} branch in {@link #doResolve} and reported as an ordinary
-     * degradation rather than as the deadline breach it actually is (both in the WARN log and in
-     * {@code prompt_degraded}). Giving the deadline its own exception type/flag so {@code
-     * SKIP_OPTIONAL} does not absorb it — i.e. a slow/hung GitLab always surfaces distinctly even when
-     * an operator has opted into graceful degradation for source-availability failures — is a
-     * deliberate policy call, not a mechanical fix: it would make SKIP_OPTIONAL's resilience guarantee
-     * narrower (a deadline breach would hard-fail POST /reviews even under SKIP_OPTIONAL), which is a
-     * real behavior change for production traffic during a slow GitLab period, not just a defect fix.
-     * Not implemented in this round for that reason. Re-evaluate if the two causes (deadline vs.
-     * ordinary unavailability) ever need to be told apart operationally — e.g. an alert wants to fire
-     * only on the former, or an operator reports "SKIP_OPTIONAL degraded silently, but it should have
-     * been an alarm" — at which point a distinct subclass is the mechanical part of the fix and this
-     * comment is the design note for the actual policy decision.
-     */
     private void checkDeadline(Instant deadline) {
-        if (Instant.now().isAfter(deadline)) {
-            throw new PromptSourceUnavailableException(
-                    "gateway.prompt.total-timeout exceeded while resolving prompt sources");
-        }
+        if (Instant.now().isAfter(deadline)) throw new PromptSourceUnavailableException("Prompt resolution deadline exceeded");
     }
 }

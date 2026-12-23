@@ -51,6 +51,8 @@ class BackendHealthCheckerStuckQueuedJobsTest extends AbstractPostgresIntegratio
     private ReviewJobRepository reviewJobRepository;
     @Autowired
     private ReviewRepository reviewRepository;
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.review.gateway.repository.ReviewPromptNotificationRepository notificationRepository;
     @Autowired
     private PlatformTransactionManager transactionManager;
 
@@ -71,6 +73,7 @@ class BackendHealthCheckerStuckQueuedJobsTest extends AbstractPostgresIntegratio
     @AfterEach
     void cleanUpCommittedRows() {
         reviewJobRepository.deleteAll();
+        notificationRepository.deleteAll();
         reviewRepository.deleteAll();
         backendRepository.deleteAll();
     }

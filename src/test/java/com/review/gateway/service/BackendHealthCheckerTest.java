@@ -46,6 +46,8 @@ class BackendHealthCheckerTest extends AbstractPostgresIntegrationTest {
     private ReviewJobRepository reviewJobRepository;
     @Autowired
     private ReviewRepository reviewRepository;
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.review.gateway.repository.ReviewPromptNotificationRepository notificationRepository;
     @Autowired
     private PlatformTransactionManager transactionManager;
     @Autowired
@@ -54,6 +56,7 @@ class BackendHealthCheckerTest extends AbstractPostgresIntegrationTest {
     @AfterEach
     void cleanUpCommittedRows() {
         reviewJobRepository.deleteAll();
+        notificationRepository.deleteAll();
         reviewRepository.deleteAll();
         backendRepository.deleteAll();
     }

@@ -58,6 +58,8 @@ class BackendDispatchFailFastEndToEndTest {
     private BackendRepository backendRepository;
     @Autowired
     private ReviewRepository reviewRepository;
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.review.gateway.repository.ReviewPromptNotificationRepository notificationRepository;
     @Autowired
     private ReviewChunkRepository reviewChunkRepository;
     @Autowired
@@ -70,6 +72,7 @@ class BackendDispatchFailFastEndToEndTest {
     void cleanUp() {
         reviewJobRepository.deleteAll();
         reviewChunkRepository.deleteAll();
+        notificationRepository.deleteAll();
         reviewRepository.deleteAll();
         backendRepository.deleteAll();
     }

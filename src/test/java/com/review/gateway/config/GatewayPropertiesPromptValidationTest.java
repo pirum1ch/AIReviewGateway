@@ -131,15 +131,13 @@ class GatewayPropertiesPromptValidationTest {
 
     /** Same rule on the override side, which feeds the same outbound fetch. */
     @Test
-    void overrideProjectRefWithDotDotSegmentRefusesStartup() {
+    void overrideProjectRefWithDotDotSegmentIsIgnoredAtStartup() {
         GatewayProperties properties = validProperties();
         GatewayProperties.Prompt.Project.Override override = new GatewayProperties.Prompt.Project.Override();
         override.setProject("..");
         properties.getPrompt().getProject().getOverrides().put("1042", override);
 
-        assertThatThrownBy(properties::validateOnStartup)
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("overrides[1042].project");
+        org.assertj.core.api.Assertions.assertThatCode(properties::validateOnStartup).doesNotThrowAnyException();
     }
 
     /** Scope guard: a legitimate dot inside a segment (e.g. a `.github`-style group) still starts. */
@@ -275,15 +273,13 @@ class GatewayPropertiesPromptValidationTest {
     // ---- overrides ----
 
     @Test
-    void overrideWithUrlShapedProjectRefusesStartup() {
+    void overrideWithUrlShapedProjectIsIgnoredAtStartup() {
         GatewayProperties properties = validProperties();
         GatewayProperties.Prompt.Project.Override override = new GatewayProperties.Prompt.Project.Override();
         override.setProject("https://evil.example/x");
         properties.getPrompt().getProject().getOverrides().put("1042", override);
 
-        assertThatThrownBy(properties::validateOnStartup)
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("overrides[1042]");
+        org.assertj.core.api.Assertions.assertThatCode(properties::validateOnStartup).doesNotThrowAnyException();
     }
 
     @Test
@@ -297,7 +293,7 @@ class GatewayPropertiesPromptValidationTest {
     }
 
     @Test
-    void tooManyOverridesRefusesStartup() {
+    void tooManyOverridesIsIgnoredAtStartup() {
         GatewayProperties properties = validProperties();
         for (int i = 0; i < 501; i++) {
             GatewayProperties.Prompt.Project.Override override = new GatewayProperties.Prompt.Project.Override();
@@ -305,7 +301,7 @@ class GatewayPropertiesPromptValidationTest {
             properties.getPrompt().getProject().getOverrides().put(String.valueOf(i), override);
         }
 
-        assertThatThrownBy(properties::validateOnStartup).isInstanceOf(IllegalStateException.class);
+        org.assertj.core.api.Assertions.assertThatCode(properties::validateOnStartup).doesNotThrowAnyException();
     }
 
     // ---- PMR-21: budget consistency ----

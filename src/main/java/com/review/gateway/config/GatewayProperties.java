@@ -74,6 +74,7 @@ public class GatewayProperties {
     private final Structured structured = new Structured();
     private final Review review = new Review();
     private final Webhook webhook = new Webhook();
+    private final Notification notification = new Notification();
 
     public Diff getDiff() {
         return diff;
@@ -125,6 +126,10 @@ public class GatewayProperties {
 
     public Webhook getWebhook() {
         return webhook;
+    }
+
+    public Notification getNotification() {
+        return notification;
     }
 
     /** PMR-14: project reference = numeric id, or up to 10 {@code /}-separated path segments — never a scheme/host. */
@@ -203,6 +208,12 @@ public class GatewayProperties {
 
         validateRetryAndBackendHealthOnStartup();
         validatePromptOnStartup();
+        if (notification.getMaxBatchSize() < 1 || notification.getInitialBackoff() == null
+                || notification.getInitialBackoff().isZero() || notification.getInitialBackoff().isNegative()
+                || notification.getLeaseDuration() == null
+                || notification.getLeaseDuration().compareTo(gitlab.getReadTimeout().plusSeconds(5)) <= 0) {
+            throw new IllegalStateException("Invalid notification batch, backoff or lease configuration");
+        }
         validateStructuredOnStartup();
         validateWebhookOnStartup();
     }
@@ -444,30 +455,8 @@ public class GatewayProperties {
         requireSourcePath("gateway.prompt.corporate.base-prompt-path", prompt.getCorporate().getBasePromptPath());
         requireSourcePath("gateway.prompt.corporate.review-rules-path", prompt.getCorporate().getReviewRulesPath());
 
-        if (prompt.getProject().isEnabled()) {
-            requireSourcePath("gateway.prompt.project.architecture-path", prompt.getProject().getArchitecturePath());
-            requireSourcePath("gateway.prompt.project.code-rules-path", prompt.getProject().getCodeRulesPath());
-        }
-
-        Map<String, Prompt.Project.Override> overrides = prompt.getProject().getOverrides();
-        if (overrides.size() > MAX_OVERRIDES) {
-            throw new IllegalStateException(
-                    "gateway.prompt.project.overrides must have at most " + MAX_OVERRIDES + " entries; got: "
-                            + overrides.size());
-        }
-        for (Map.Entry<String, Prompt.Project.Override> entry : overrides.entrySet()) {
-            String prefix = "gateway.prompt.project.overrides[" + entry.getKey() + "]";
-            Prompt.Project.Override override = entry.getValue();
-            requireProjectRef(prefix + ".project", override.getProject());
-            if (override.getRef() != null) {
-                requireRef(prefix + ".ref", override.getRef());
-            }
-            if (override.getArchitecturePath() != null) {
-                requireSourcePath(prefix + ".architecture-path", override.getArchitecturePath());
-            }
-            if (override.getCodeRulesPath() != null) {
-                requireSourcePath(prefix + ".code-rules-path", override.getCodeRulesPath());
-            }
+        if (!prompt.getProject().getOverrides().isEmpty()) {
+            log.warn("gateway.prompt.project.overrides is deprecated and ignored; use .env-rev");
         }
 
         String onError = prompt.getErrorHandling().getOnError();
@@ -1771,6 +1760,46 @@ public class GatewayProperties {
             this.allowedPromptVersions = allowedPromptVersions != null
                     ? allowedPromptVersions : new LinkedHashSet<>();
         }
+    }
+
+    /**
+     * Prompt notification delivery ({@code gateway.notification.*}, B3: Prompt Model Layers).
+     *
+     * <p><b>Trust decision:</b> all config here is deploy-gated via {@code @ConfigurationProperties},
+     * never runtime-mutable (no admin endpoint, no DB table).
+     */
+    public static class Notification {
+        /** Max notifications to fetch per delivery tick. */
+        private int maxBatchSize = 20;
+        /** Duration of a lease held by a delivery worker (B3); expired leases are reclaimable. */
+        private Duration leaseDuration = Duration.ofMinutes(2);
+        /** Initial backoff for uncertain deliveries (exponential: attempt N gets initialBackoff * 2^(N-1)). */
+        private Duration initialBackoff = Duration.ofMinutes(1);
+        public int getMaxBatchSize() {
+            return maxBatchSize;
+        }
+
+        public void setMaxBatchSize(int maxBatchSize) {
+            this.maxBatchSize = maxBatchSize;
+        }
+
+        public Duration getLeaseDuration() {
+            return leaseDuration;
+        }
+
+        public void setLeaseDuration(Duration leaseDuration) {
+            this.leaseDuration = leaseDuration;
+        }
+
+        public Duration getInitialBackoff() {
+            return initialBackoff;
+        }
+
+        public void setInitialBackoff(Duration initialBackoff) {
+            this.initialBackoff = initialBackoff;
+        }
+
+
     }
 
     /**

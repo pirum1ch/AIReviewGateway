@@ -53,6 +53,8 @@ class SweepObsoleteStaleReadTest extends AbstractPostgresIntegrationTest {
 
     @Autowired
     private ReviewRepository reviewRepository;
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.review.gateway.repository.ReviewPromptNotificationRepository notificationRepository;
     @Autowired
     private ReviewInputRepository reviewInputRepository;
     @Autowired
@@ -72,6 +74,7 @@ class SweepObsoleteStaleReadTest extends AbstractPostgresIntegrationTest {
 
     @AfterEach
     void cleanUp() {
+        notificationRepository.deleteAll();
         reviewRepository.deleteAll();
     }
 
@@ -91,7 +94,7 @@ class SweepObsoleteStaleReadTest extends AbstractPostgresIntegrationTest {
         return new ReviewService(reviewRepository, reviewInputRepository, reviewChunkRepository,
                 reviewJobRepository, reviewCommentRepository, reviewPromptSectionRepository, deduplicationService,
                 diffSizeValidator, diffChunker, chunkContextRenderer, promptManager, eventService, stateMachine,
-                jobStateMachine, new StructuredPathValidator(), properties, entityManager, transactionManager);
+                jobStateMachine, new StructuredPathValidator(), properties, entityManager, transactionManager, org.mockito.Mockito.mock(PromptNotificationService.class));
     }
 
     @Test

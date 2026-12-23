@@ -104,7 +104,7 @@ class ReviewServiceTest {
         reviewService = new ReviewService(reviewRepository, reviewInputRepository, reviewChunkRepository,
                 reviewJobRepository, reviewCommentRepository, reviewPromptSectionRepository, deduplicationService,
                 diffSizeValidator, diffChunker, chunkContextRenderer, promptManager, eventService, stateMachine,
-                jobStateMachine, structuredPathValidator, properties, entityManager, transactionManager);
+                jobStateMachine, structuredPathValidator, properties, entityManager, transactionManager, org.mockito.Mockito.mock(PromptNotificationService.class));
     }
 
     private CreateReviewCommand command(String headSha) {
@@ -205,7 +205,7 @@ class ReviewServiceTest {
                 .thenAnswer(inv -> ReviewTestSupport.withId(inv.getArgument(0), 302L));
         when(diffSizeValidator.estimateTokens("diff content")).thenReturn(42);
         when(promptManager.resolve(1L)).thenReturn(new PromptManager.PromptResolution(
-                com.review.gateway.model.enums.PromptBundleMode.REPO, List.of(), 10, false, List.of()));
+                com.review.gateway.model.enums.PromptBundleMode.REPO, List.of(), 10, false, List.of(), List.of()));
 
         reviewService.createReview(command("sha-1"));
 

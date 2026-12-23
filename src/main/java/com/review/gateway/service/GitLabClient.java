@@ -18,7 +18,7 @@ import java.util.Optional;
  * feature/03-api-security; this stage only defines the contract {@link GitLabPublisher} programs
  * against, so it can be unit-tested against a mock now.
  *
- * <p>Prompt Manager (V3, architecture §7) adds three new read-only calls, all served by the dedicated
+ * <p>Prompt Manager (V3, architecture §7) uses read-only calls, all served by the dedicated
  * {@code gitLabPromptRestClient} bean (separate token/timeouts from the write-scoped
  * {@code gitLabRestClient} used by {@link #postDiscussion} — PMR-15).
  */
@@ -67,8 +67,7 @@ public interface GitLabClient {
      * bounded at {@code maxBytes + 1} (PMR-17 — never buffers first and checks after).
      *
      * @return the file's content, decoded as UTF-8, or {@link Optional#empty()} on a bare 404 (the
-     *         project/ref must already have been proven reachable by a prior {@link #resolveCommitSha}
-     *         call for this to be interpreted as "file genuinely absent" rather than "no access")
+     *         project/ref must already have been proven reachable by commit or branch resolution for this to be interpreted as "file genuinely absent" rather than "no access")
      * @throws PromptSourceUnavailableException on any other non-2xx response or network failure
      * @throws PromptSourceInvalidException if the file exceeds {@code maxBytes}, is not valid UTF-8,
      *         contains a NUL byte, or is empty
@@ -81,6 +80,13 @@ public interface GitLabClient {
      * @throws PromptSourceUnavailableException on any non-2xx response (including 404)
      */
     String resolveDefaultBranch(String projectRef);
+
+    /**
+     * Pins the named branch to its commit SHA only if GitLab confirms it is still the default branch.
+     *
+     * @throws PromptSourceUnavailableException if the branch lookup or validation fails
+     */
+    String resolveDefaultBranchCommitSha(String projectRef, String branch);
 
     // ---- GitLab Webhook Diff Trigger (read-only, gitLabDiffRestClient, gateway.gitlab.diffToken) ----
 
@@ -151,6 +157,48 @@ public interface GitLabClient {
 
     /** {@code compareTimeout} is GitLab's own whole-response truncation signal (WHR-16). */
     record CompareResult(boolean compareTimeout, List<DiffEntry> files) {
+    }
+
+    // ---- B2: Project ID resolution, MR notes (Prompt Model Layers v2) ----
+
+    /**
+     * Resolves {@code projectRef}'s numeric GitLab project ID. Used for self-reference checking
+     * against the reviewed project's numeric ID — the path-based API only works for lookups,
+     * not for the numeric ID field itself.
+     *
+     * @throws PromptSourceUnavailableException on any non-2xx response (including 404)
+     */
+    Long resolveProjectId(String projectRef);
+
+    /**
+     * Creates a note on the given Merge Request, returning the server-assigned note id.
+     * Uses the write-scoped {@code gitLabRestClient} (same as {@link #postDiscussion}).
+     *
+     * @return the GitLab note id, or {@link Optional#empty()} on any failure (best-effert for
+     *         notification delivery — the caller retries rather than fails)
+     */
+    /** Numeric identity of the write credential, independent of webhook configuration. */
+    Optional<Long> currentWriteUserId();
+    /** Verified MR identity and head using the write credential. Unknown is never absent. */
+    Optional<String> fetchNotificationHead(Long projectId, Long mergeRequestId);
+
+    Optional<Long> createMergedNote(Long projectId, Long mergeRequestId, String body);
+
+    /**
+     * Lists recent MR notes for author verification during uncertain delivery follow-up.
+     * Paginates with {@code per_page=20} up to a bounded page count.
+     *
+     * @return the list of notes, or {@link Optional#empty()} on any read failure (best-effort,
+     *         never throws — caller acts on empty as "verification unavailable")
+     */
+    Optional<List<MergedNote>> listMergedNotes(Long projectId, Long mergeRequestId);
+
+    /** A GitLab MR note/comment with author metadata. */
+    record MergedNote(Long id, String body, Author author) {
+    }
+
+    /** GitLab user identity for note author verification. */
+    record Author(Long id, String username, boolean bot) {
     }
 
     /**

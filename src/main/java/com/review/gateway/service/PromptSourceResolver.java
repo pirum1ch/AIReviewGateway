@@ -24,6 +24,9 @@ import java.util.Optional;
 @Service
 public class PromptSourceResolver {
 
+    static final String BUNDLE_SYSTEM_PATH = ".airg-prompts/system.md";
+    static final String BUNDLE_RULES_PATH = ".airg-prompts/review-rules.md";
+
     private final GatewayProperties properties;
 
     public PromptSourceResolver(GatewayProperties properties) {

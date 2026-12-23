@@ -47,11 +47,14 @@ class LockTimeoutMappingTest {
     private TestRestTemplate restTemplate;
     @Autowired
     private ReviewRepository reviewRepository;
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.review.gateway.repository.ReviewPromptNotificationRepository notificationRepository;
     @Autowired
     private PlatformTransactionManager transactionManager;
 
     @AfterEach
     void cleanUp() {
+        notificationRepository.deleteAll();
         reviewRepository.deleteAll();
     }
 

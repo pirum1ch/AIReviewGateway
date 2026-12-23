@@ -70,9 +70,12 @@ class ClaimCancelObsoleteConcurrencyTest {
     private BackendRepository backendRepository;
     @Autowired
     private ReviewRepository reviewRepository;
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.review.gateway.repository.ReviewPromptNotificationRepository notificationRepository;
 
     @AfterEach
     void cleanUp() {
+        notificationRepository.deleteAll();
         reviewRepository.deleteAll();
         backendRepository.deleteAll();
     }

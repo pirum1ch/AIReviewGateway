@@ -208,26 +208,63 @@ deliberate decision (`GatewayProperties.validateOnStartup()`/`validatePromptOnSt
 To opt in, set `PROMPT_MANAGER_ENABLED=true` and provision:
 
 - `GITLAB_PROMPT_TOKEN` — a **separate, read-only** GitLab project/group access token
-  (`read_api`/`read_repository` scope — never `api`/write), used exclusively for the three Prompt
-  Manager reads (`GitLabClientImpl.resolveCommitSha`/`fetchRawFile`/`resolveDefaultBranch`) via the
-  dedicated `gitLabPromptRestClient` bean — the write-scoped `GITLAB_TOKEN` above is never sent on a
-  read call and vice versa (PMR-15). For the corporate prompt repo specifically, issue a **project
-  access token scoped to that one project**; for project reads, prefer a **group access token with
-  `read_repository` only** over an `api`-scoped personal token. Like `GITLAB_TOKEN`, this is checked
+  (`read_api`/`read_repository` scope — never write), used for Prompt Manager project metadata,
+  branch, commit and file reads through the dedicated `gitLabPromptRestClient` bean. It must cover
+  the reviewed repositories, their selected external prompt repositories and the corporate fallback
+  repository. Choose read-only scopes that permit those GitLab API endpoints. The write-scoped
+  `GITLAB_TOKEN` publishes notifications and reads MR state, bot identity and notes for delivery
+  reconciliation; it is not used to retrieve prompt files. Like `GITLAB_TOKEN`, the prompt token is checked
   only for presence (not the 32-character floor), for the same reason — it is GitLab's own fixed token
   format, not an operator-chosen secret.
 - `PROMPT_CORPORATE_PROJECT` — the numeric id or `group/project` path of the corporate prompt repo
-  (mandatory once enabled; `gateway.prompt.corporate.project` has no default and startup fails without
-  it). `PROMPT_CORPORATE_REF` (default `main`), `PROMPT_CORPORATE_BASE_PROMPT_PATH` (default
+  (required at startup when enabled, and read when the project has no `.env-rev` and none of the
+  four known `.airg-prompts/` files).
+  `PROMPT_CORPORATE_REF` (default `main`), `PROMPT_CORPORATE_BASE_PROMPT_PATH` (default
   `prompts/base-system-prompt.md`) and `PROMPT_CORPORATE_REVIEW_RULES_PATH` (default
   `prompts/review-rules.md`) are optional overrides of the corporate source paths.
-- `PROMPT_ON_ERROR` (default `FAIL`) — set to `SKIP_OPTIONAL` to let an unusable/oversized *optional*
-  `PROJECT_*` section degrade the Review rather than block `POST /reviews`; corporate sections are
-  always `FAIL`, not configurable.
+- `PROMPT_ON_ERROR` (default `FAIL`) — `SKIP_OPTIONAL` permits dropping automatically discovered
+  local optional context. System instructions, review rules, and explicitly selected external files
+  remain required.
 
-With the kill-switch at its default (`false`), `GatewayProperties.validateOnStartup()` skips all
-`gateway.prompt.*` validation, including `GITLAB_PROMPT_TOKEN`'s presence check, and behavior is
-byte-identical to pre-V3.
+To adopt a project bundle, merge `.airg-prompts/system.md` and `.airg-prompts/review-rules.md`
+into the project's protected default branch. Add `architecture.md` and `code-rules.md` as
+needed. Missing optional files are omitted. The existing project-sections switch controls
+architecture and code rules. Each project uses the same convention and Gateway configuration.
+The deployment's read-only prompt token needs access to the participating repositories and the
+fallback corporate repository. Reserve approval of prompt changes for trusted maintainers.
+
+Alternatively, commit a root `.env-rev` with `PROMPT_PROJECT`, optional `PROMPT_REF`,
+and one or more of `PROMPT_SYSTEM_PATH`, `PROMPT_REVIEW_RULES_PATH`,
+`PROMPT_ARCHITECTURE_PATH`, and `PROMPT_CODE_RULES_PATH`. Paths refer to files in the selected
+external project. Omitted sections are read from `.airg-prompts/`. The combined project set must
+contain system instructions and review rules. All requests use the existing `GITLAB_BASE_URL`.
+The prompt token's GitLab permissions determine which external projects can be read.
+
+Migrate existing `.ai-review/` files and operator project-source overrides to these sources before
+upgrading. Existing review snapshots remain available for jobs already created.
+
+The selection and asynchronous publication diagrams in [README §6.1b](README.md#61b-prompt-manager-and-system-prompt-assembly)
+describe the runtime behavior. The Worker may complete while the introductory MR notice is being
+delivered. Gateway publishes findings and marks the review `PUBLISHED` only after that notice is
+confirmed, including when there are no findings. Delivery is retried after interruptions; an uncertain
+send is reconciled with GitLab before another attempt. Remote exactly-once delivery is not guaranteed.
+
+Before rollout, verify the read token can access the reviewed, external and fallback projects and the
+publication token can read MR state and notes and create notes. Apply Flyway V8 and grant the Gateway
+role access to `review_prompt_notifications` and its sequence as shown below. Upgrade Gateway instances
+together so older publishers cannot bypass the ordering barrier. For rollback, stop new review intake,
+drain accepted reviews and resolve uncertain notices before returning to an older version. Keep the
+notification table and review snapshots available during recovery.
+
+Upgrade Gateway instances together before enabling project bundles. Before reverting to a
+Gateway build that predates bundles, stop new bundle reviews and drain queued and running
+bundle jobs with the updated Gateway. The older formatter cannot interpret an explicit
+absence of bundle review rules.
+
+With the kill-switch at its default (`false`), `GatewayProperties.validateOnStartup()` skips
+`gateway.prompt.*` validation, including `GITLAB_PROMPT_TOKEN`'s presence check. Reviews use the
+embedded Worker template without reading prompt files. New reviews still receive an introductory
+MR note identifying that mode before their results are published.
 
 **Structured Review Output (V5): no new secret, but a hard deployment-order prerequisite.** `v3` support
 adds no credential of its own — it reuses the existing `CI_TOKEN`/`WORKER_TOKEN` and three optional,
@@ -355,7 +392,7 @@ first successful connection it automatically applies `V1__initial_schema.sql`, w
 | `review_jobs` | Current execution record, 1:1 with `reviews`: `backend_id`, `worker_id`, `heartbeat_at`, `claimed_at`, `started_at`, `finished_at`, `last_error`. |
 | `review_results` | Raw model response (mandatory) + token/duration/model metadata, 1:1 with `reviews`. |
 | `review_comments` | Parsed `{file_path, line_number, severity, comment}` rows + `discussion_id`/`published_at` for idempotent GitLab publishing. |
-| `review_events` | Append-only audit trail (`CREATED/CLAIMED/RUNNING/HEARTBEAT/RETRY/COMPLETED/PUBLISHED/FAILED/OBSOLETE/CANCELLED`). |
+| `review_events` | Append-only audit trail (`CREATED/CLAIMED/RUNNING/HEARTBEAT/RETRY/COMPLETED/PUBLISHED/FAILED/OBSOLETE/CANCELLED` + prompt-layer `PROMPT_DISABLED/PROMPT_SECTION_MISSING/PROMPT_SECTIONS_MISSING/PROMPT_SOURCE_OVERRIDE`). |
 
 `spring.jpa.hibernate.ddl-auto: validate` means Hibernate never generates DDL of its own — the schema is
 exclusively Flyway-owned; nothing further to run by hand beyond granting the role above access.
@@ -376,6 +413,7 @@ GRANT SELECT, INSERT ON review_events TO review_gateway;   -- no UPDATE/DELETE
 -- Prompt Manager (V3, PMR-07): same append-only contract as review_events -- the resolved sections
 -- are an immutable audit/provenance record, never rewritten after insert.
 GRANT SELECT, INSERT ON review_prompt_sections TO review_gateway;   -- no UPDATE/DELETE
+GRANT SELECT, INSERT, UPDATE ON review_prompt_notifications TO review_gateway;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO review_gateway;
 ```
 
@@ -959,6 +997,15 @@ Ordered checklist, using the tokens/hosts from the sections above:
      30s tick; `gateway.heartbeat.timeout`, 180s staleness) to requeue/fail it if the Worker died mid-job.
    - **Stuck in `COMPLETED`** (never reaches `PUBLISHED`). GitLab connectivity/`GITLAB_TOKEN` problem —
      check the Gateway's own logs for `Transient GitLab publish failure` (`GitLabPublisher`).
+     For new reviews, also check whether the introductory prompt note is confirmed:
+     `SELECT id, status, attempt_count, next_attempt_at, lease_expires_at, last_error_code FROM review_prompt_notifications WHERE review_id = <N>;`.
+     A pending or uncertain START blocks result publication, including reviews with no findings.
+     `UNCERTAIN` means the previous HTTP outcome needs reconciliation with the bot's MR notes.
+     Restore GitLab connectivity and the publication token's permissions to read MR state, its own
+     identity and notes, and to create notes; then allow the scheduled retry to reconcile delivery.
+     Do not delete the outbox row, force it to SENT, or manually publish results around the barrier:
+     those actions can produce duplicates or reverse the required message order. Persistent access
+     errors require correcting token permissions, not rerunning the LLM review.
    - **Any state, for the full history:** query `review_events` directly in PostgreSQL —
      `SELECT * FROM review_events WHERE review_id = <N> ORDER BY created_at;` — every transition (and
      every heartbeat) is recorded there, including `worker_id`/`backend_id` attribution where applicable.
@@ -1301,6 +1348,18 @@ repeatedly, ask that project to resubmit with `promptVersion: v2` while investig
 | `PROMPT_CORPORATE_BASE_PROMPT_PATH` | `gateway.prompt.corporate.base-prompt-path` | путь к базовому промпту в репозитории |
 | `PROMPT_CORPORATE_REVIEW_RULES_PATH` | `gateway.prompt.corporate.review-rules-path` | путь к правилам ревью |
 | `PROMPT_ON_ERROR` | `gateway.prompt.error-handling.on-error` | `FAIL` (по умолчанию) \| `SKIP_OPTIONAL` |
+| `PROMPT_PROJECT` | `gateway.prompt.project.enabled` | `true` (по умолчанию) — переключатель вложенного проектного бандла |
+| `PROMPT_REF` | `overrides.<projectId>.ref` | git-ref проектного бандла (внутри `overrides.<projectId>.*`) |
+| `PROMPT_SYSTEM_PATH` | `overrides.<projectId>.system-path` | путь к `system.md` проектного бандла (внутри `overrides.<projectId>.*`) |
+| `PROMPT_REVIEW_RULES_PATH` | `overrides.<projectId>.review-rules-path` | путь к `review-rules.md` проектного бандла (внутри `overrides.<projectId>.*`) |
+| `PROMPT_ARCHITECTURE_PATH` | `overrides.<projectId>.architecture-path` | путь к `architecture.md` проектного бандла (внутри `overrides.<projectId>.*`, по умолчанию `.ai-review/architecture.md`) |
+| `PROMPT_CODE_RULES_PATH` | `overrides.<projectId>.code-rules-path` | путь к `code-rules.md` проектного бандла (внутри `overrides.<projectId>.*`, по умолчанию `.ai-review/code-rules.md`) |
+
+Проектный бандл — это опциональный набор файлов в репозитории клиента, который переопределяет
+корпоративные секции для конкретного `projectId`. Пунктирные свойства (`system-path`,
+`review-rules-path`, `architecture-path`, `code-rules-path`) живут внутри `overrides.<projectId>.`,
+а не на плоскости корпоративных свойств. Пустой объект `overrides` означает, что проектный бандл
+отключён (`gateway.prompt.project.enabled=false`), и система ведёт себя как без него.
 
 **Gateway, §A — Backend Self-Registration (опционально, выключено по умолчанию, BSQ-01..24):**
 

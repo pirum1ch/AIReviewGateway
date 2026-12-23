@@ -58,6 +58,8 @@ class BackendDispatcherClaimDeclineTransactionBugTest {
     private BackendRepository backendRepository;
     @Autowired
     private ReviewRepository reviewRepository;
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.review.gateway.repository.ReviewPromptNotificationRepository notificationRepository;
     @Autowired
     private ReviewInputRepository reviewInputRepository;
     @Autowired
@@ -65,6 +67,7 @@ class BackendDispatcherClaimDeclineTransactionBugTest {
 
     @AfterEach
     void cleanUp() {
+        notificationRepository.deleteAll();
         reviewRepository.deleteAll();
         backendRepository.deleteAll();
     }

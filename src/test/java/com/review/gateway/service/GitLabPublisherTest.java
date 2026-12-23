@@ -53,6 +53,8 @@ class GitLabPublisherTest extends AbstractPostgresIntegrationTest {
 
     @Autowired
     private ReviewRepository reviewRepository;
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.review.gateway.repository.ReviewPromptNotificationRepository notificationRepository;
     @Autowired
     private ReviewCommentRepository reviewCommentRepository;
     @Autowired
@@ -72,6 +74,7 @@ class GitLabPublisherTest extends AbstractPostgresIntegrationTest {
      */
     @AfterEach
     void cleanUpCommittedRows() {
+        notificationRepository.deleteAll();
         reviewRepository.deleteAll();
     }
 
@@ -90,14 +93,44 @@ class GitLabPublisherTest extends AbstractPostgresIntegrationTest {
                                           DiffPositionResolver diffPositionResolver, MetricsCounters metricsCounters) {
         EventService eventService = new EventService(reviewEventRepository, new TextSanitizer());
         StateMachine stateMachine = new StateMachine(eventService);
+        PromptNotificationService notifications = org.mockito.Mockito.mock(PromptNotificationService.class);
+        org.mockito.Mockito.when(notifications.startConfirmed(org.mockito.ArgumentMatchers.anyLong())).thenReturn(true);
         return new GitLabPublisher(reviewRepository, reviewCommentRepository, reviewInputRepository, stateMachine,
-                gitLabClient, diffPositionResolver, properties, metricsCounters, transactionManager);
+                gitLabClient, diffPositionResolver, properties, metricsCounters, transactionManager, notifications);
     }
 
     private Review persistReview(String headSha, ReviewStatus status) {
         Review review = new Review(1L, 1L, headSha, "base", "v1", 10);
         review.setStatus(status);
         return reviewRepository.saveAndFlush(review);
+    }
+
+    @Test
+    void unconfirmedStartBlocksEvenEmptyReview() {
+        Review review = persistReview("pending-start", ReviewStatus.COMPLETED);
+        var client = Mockito.mock(GitLabClient.class);
+        var notifications = Mockito.mock(PromptNotificationService.class);
+        var publisher = new GitLabPublisher(reviewRepository, reviewCommentRepository, reviewInputRepository,
+                new StateMachine(new EventService(reviewEventRepository, new TextSanitizer())), client,
+                new DiffPositionResolver(), new GatewayProperties(), new MetricsCounters(), transactionManager, notifications);
+        assertThat(publisher.publishReview(review.getId())).isEqualTo(PublishOutcome.PARTIAL);
+        assertThat(reviewRepository.findById(review.getId()).orElseThrow().getStatus()).isEqualTo(ReviewStatus.COMPLETED);
+        Mockito.verifyNoInteractions(client);
+    }
+
+    @Test
+    void supersededStartMakesCompletedReviewObsoleteWithoutPublishing() {
+        Review review = persistReview("superseded-start", ReviewStatus.COMPLETED);
+        persistComment(review, "finding");
+        var client = Mockito.mock(GitLabClient.class);
+        var notifications = Mockito.mock(PromptNotificationService.class);
+        when(notifications.startSuperseded(review.getId())).thenReturn(true);
+        var publisher = new GitLabPublisher(reviewRepository, reviewCommentRepository, reviewInputRepository,
+                new StateMachine(new EventService(reviewEventRepository, new TextSanitizer())), client,
+                new DiffPositionResolver(), new GatewayProperties(), new MetricsCounters(), transactionManager, notifications);
+        publisher.publishReview(review.getId());
+        assertThat(reviewRepository.findById(review.getId()).orElseThrow().getStatus()).isEqualTo(ReviewStatus.OBSOLETE);
+        Mockito.verifyNoInteractions(client);
     }
 
     private ReviewComment persistComment(Review review, String text) {

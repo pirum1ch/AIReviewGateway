@@ -52,6 +52,8 @@ class SecurityMatrixTest {
     private BackendRepository backendRepository;
     @Autowired
     private ReviewRepository reviewRepository;
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.review.gateway.repository.ReviewPromptNotificationRepository notificationRepository;
 
     @AfterEach
     void cleanUp() {
@@ -61,6 +63,7 @@ class SecurityMatrixTest {
         // per-test scoping -- it just takes the oldest QUEUED row) and produce a confusing, seemingly
         // unrelated test-order-dependent failure elsewhere. Reviews must go first (cascades review_jobs)
         // so backends -- still possibly referenced by a review_jobs row -- can be deleted afterward.
+        notificationRepository.deleteAll();
         reviewRepository.deleteAll();
         backendRepository.deleteAll();
     }

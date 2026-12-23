@@ -54,6 +54,8 @@ class WebhookReviewTriggerServiceIntegrationTest extends AbstractPostgresIntegra
 
     @Autowired
     private ReviewRepository reviewRepository;
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.review.gateway.repository.ReviewPromptNotificationRepository notificationRepository;
     @Autowired
     private ReviewInputRepository reviewInputRepository;
     @Autowired
@@ -73,6 +75,7 @@ class WebhookReviewTriggerServiceIntegrationTest extends AbstractPostgresIntegra
 
     @AfterEach
     void cleanUp() {
+        notificationRepository.deleteAll();
         reviewRepository.deleteAll();
     }
 
@@ -101,7 +104,7 @@ class WebhookReviewTriggerServiceIntegrationTest extends AbstractPostgresIntegra
         return new ReviewService(reviewRepository, reviewInputRepository, reviewChunkRepository,
                 reviewJobRepository, reviewCommentRepository, reviewPromptSectionRepository, deduplicationService,
                 diffSizeValidator, diffChunker, chunkContextRenderer, promptManager, eventService, stateMachine,
-                jobStateMachine, new StructuredPathValidator(), properties, entityManager, transactionManager);
+                jobStateMachine, new StructuredPathValidator(), properties, entityManager, transactionManager, org.mockito.Mockito.mock(PromptNotificationService.class));
     }
 
     private WebhookReviewTriggerService newTriggerService(GatewayProperties properties, GitLabClient gitLabClient) {

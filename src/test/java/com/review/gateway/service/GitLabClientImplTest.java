@@ -396,50 +396,57 @@ class GitLabClientImplTest {
                 .isInstanceOf(PromptSourceUnavailableException.class);
     }
 
-    /**
-     * F-PM-06 regression: {@code default_branch} is repo-controlled input (PMR-25), sanitized at its
-     * single entry point via the same {@link TextSanitizer} section text uses -- a bidi-override
-     * character (Trojan-Source class, U+202E here) must not survive into the returned branch name.
-     */
     @Test
-    void resolveDefaultBranchStripsControlAndFormatCharacters() {
-        String rawBranch = "featu‮re/evil";
+    void resolveDefaultBranchRejectsNamesChangedBySanitizer() {
+        String rawBranch = "featu\u202Ere/unsafe";
         promptMockServer.expect(requestTo(BASE_URL + "/projects/42"))
                 .andExpect(method(GET))
-                .andRespond(withSuccess("{\"id\": 42, \"default_branch\": \"" + rawBranch + "\"}",
-                        MediaType.APPLICATION_JSON));
-
-        String branch = client.resolveDefaultBranch("42");
-
-        assertThat(branch).isEqualTo("feature/evil");
-        assertThat(branch).doesNotContain("‮");
-    }
-
-    /** F-PM-06: caps at 200 chars, below {@code reviews.source_ref VARCHAR(256)}, never overflows the column. */
-    @Test
-    void resolveDefaultBranchCapsExcessiveLength() {
-        String rawBranch = "f".repeat(400);
-        promptMockServer.expect(requestTo(BASE_URL + "/projects/42"))
-                .andExpect(method(GET))
-                .andRespond(withSuccess("{\"id\": 42, \"default_branch\": \"" + rawBranch + "\"}",
-                        MediaType.APPLICATION_JSON));
-
-        String branch = client.resolveDefaultBranch("42");
-
-        assertThat(branch).hasSize(200);
-        assertThat(branch).endsWith("...");
-    }
-
-    /** F-PM-06 scope guard: a branch name that sanitizes to nothing publishable is treated as unavailable, not blank/null. */
-    @Test
-    void resolveDefaultBranchThatSanitizesToNothingIsUnavailable() {
-        String rawBranch = "‮‮‮"; // entirely bidi-override control characters
-        promptMockServer.expect(requestTo(BASE_URL + "/projects/42"))
-                .andExpect(method(GET))
-                .andRespond(withSuccess("{\"id\": 42, \"default_branch\": \"" + rawBranch + "\"}",
+                .andRespond(withSuccess("{\"default_branch\": \"" + rawBranch + "\"}",
                         MediaType.APPLICATION_JSON));
 
         assertThatThrownBy(() -> client.resolveDefaultBranch("42"))
+                .isInstanceOf(PromptSourceUnavailableException.class);
+    }
+
+    @Test
+    void resolveDefaultBranchRejectsExcessiveLength() {
+        String rawBranch = "f".repeat(400);
+        promptMockServer.expect(requestTo(BASE_URL + "/projects/42"))
+                .andRespond(withSuccess("{\"default_branch\": \"" + rawBranch + "\"}",
+                        MediaType.APPLICATION_JSON));
+
+        assertThatThrownBy(() -> client.resolveDefaultBranch("42"))
+                .isInstanceOf(PromptSourceUnavailableException.class);
+    }
+
+    @Test
+    void resolvesExactDefaultBranchThroughPromptClient() {
+        String sha = "a".repeat(40);
+        promptMockServer.expect(requestTo(BASE_URL + "/projects/42/repository/branches/release%2Fstable"))
+                .andExpect(method(GET))
+                .andRespond(withSuccess("{\"default\":true,\"commit\":{\"id\":\"" + sha + "\"}}",
+                        MediaType.APPLICATION_JSON));
+
+        assertThat(client.resolveDefaultBranchCommitSha("42", "release/stable")).isEqualTo(sha);
+    }
+
+    @Test
+    void rejectsDefaultBranchMetadataRace() {
+        promptMockServer.expect(requestTo(BASE_URL + "/projects/42/repository/branches/main"))
+                .andRespond(withSuccess("{\"default\":false,\"commit\":{\"id\":\"" + "a".repeat(40) + "\"}}",
+                        MediaType.APPLICATION_JSON));
+
+        assertThatThrownBy(() -> client.resolveDefaultBranchCommitSha("42", "main"))
+                .isInstanceOf(PromptSourceUnavailableException.class);
+    }
+
+    @Test
+    void rejectsMalformedDefaultBranchCommit() {
+        promptMockServer.expect(requestTo(BASE_URL + "/projects/42/repository/branches/main"))
+                .andRespond(withSuccess("{\"default\":true,\"commit\":{\"id\":\"bad-id\"}}",
+                        MediaType.APPLICATION_JSON));
+
+        assertThatThrownBy(() -> client.resolveDefaultBranchCommitSha("42", "main"))
                 .isInstanceOf(PromptSourceUnavailableException.class);
     }
 
@@ -911,5 +918,253 @@ class GitLabClientImplTest {
 
         assertThat(refs).hasSize(1);
         diffMockServer.verify(); // only one page was ever requested
+    }
+
+    // ---- B2: resolveProjectId (Prompt Model Layers v2) ----
+
+    @Test
+    void resolveProjectIdReturnsNumericId() {
+        promptMockServer.expect(requestTo(BASE_URL + "/projects/42"))
+                .andExpect(method(GET))
+                .andExpect(header("PRIVATE-TOKEN", "test-gitlab-prompt-token-01234567890"))
+                .andRespond(withSuccess("{\"id\": 999999}", MediaType.APPLICATION_JSON));
+
+        Long id = client.resolveProjectId("42");
+
+        assertThat(id).isEqualTo(999999L);
+        promptMockServer.verify();
+    }
+
+    @Test
+    void resolveProjectIdUrlEncodesAGroupPath() {
+        promptMockServer.expect(requestTo(BASE_URL + "/projects/org%2Fteam-a"))
+                .andRespond(withSuccess("{\"id\": 777}", MediaType.APPLICATION_JSON));
+
+        Long id = client.resolveProjectId("org/team-a");
+
+        assertThat(id).isEqualTo(777L);
+        promptMockServer.verify();
+    }
+
+    @Test
+    void resolveProjectId404IsUnavailable() {
+        promptMockServer.expect(requestTo(BASE_URL + "/projects/999"))
+                .andRespond(withStatus(org.springframework.http.HttpStatus.NOT_FOUND));
+
+        assertThatThrownBy(() -> client.resolveProjectId("999"))
+                .isInstanceOf(PromptSourceUnavailableException.class);
+    }
+
+    @Test
+    void resolveProjectIdServerErrorIsUnavailable() {
+        promptMockServer.expect(requestTo(BASE_URL + "/projects/42"))
+                .andRespond(withServerError());
+
+        assertThatThrownBy(() -> client.resolveProjectId("42"))
+                .isInstanceOf(PromptSourceUnavailableException.class);
+    }
+
+    @Test
+    void resolveProjectIdUsesPromptClientNotWriteClient() {
+        promptMockServer.expect(requestTo(BASE_URL + "/projects/42"))
+                .andExpect(header("PRIVATE-TOKEN", "test-gitlab-prompt-token-01234567890"))
+                .andRespond(withSuccess("{\"id\": 123}", MediaType.APPLICATION_JSON));
+
+        client.resolveProjectId("42");
+
+        promptMockServer.verify();
+        mockServer.verify(); // zero interactions on write-scoped client
+    }
+
+    // ---- B2: createMergedNote (Prompt Model Layers v2) ----
+
+    @Test
+    void createMergedNoteReturnsNoteIdOnSuccess() {
+        mockServer.expect(requestTo(BASE_URL + "/projects/10/merge_requests/5/notes"))
+                .andExpect(method(POST))
+                .andExpect(content().json("{\"body\":\"notification\"}"))
+                .andExpect(content().contentType(MediaType.APPLICATION_JSON))
+                .andRespond(withSuccess("{\"id\": 55, \"body\": \"notification\"}", MediaType.APPLICATION_JSON));
+
+        Optional<Long> noteId = client.createMergedNote(10L, 5L, "notification");
+
+        assertThat(noteId).contains(55L);
+        mockServer.verify();
+    }
+
+    @Test
+    void createMergedNoteReturnsEmptyOnServerError() {
+        mockServer.expect(requestTo(BASE_URL + "/projects/10/merge_requests/5/notes"))
+                .andRespond(withServerError());
+
+        Optional<Long> noteId = client.createMergedNote(10L, 5L, "notification");
+
+        assertThat(noteId).isEmpty();
+        mockServer.verify();
+    }
+
+    @Test
+    void createMergedNoteReturnsEmptyOnEmptyBodyResponse() {
+        mockServer.expect(requestTo(BASE_URL + "/projects/10/merge_requests/5/notes"))
+                .andRespond(withSuccess("{}", MediaType.APPLICATION_JSON));
+
+        Optional<Long> noteId = client.createMergedNote(10L, 5L, "notification");
+
+        assertThat(noteId).isEmpty();
+    }
+
+    @Test
+    void createMergedNoteNeverThrowsOnFailure() {
+        mockServer.expect(requestTo(BASE_URL + "/projects/10/merge_requests/5/notes"))
+                .andRespond(request -> {
+                    throw new java.io.IOException("connection refused");
+                });
+
+        Optional<Long> noteId = client.createMergedNote(10L, 5L, "notification");
+
+        assertThat(noteId).isEmpty();
+        mockServer.verify();
+    }
+
+    // ---- B2: listMergedNotes (Prompt Model Layers v2) ----
+
+    @Test
+    void listMergedNotesReturnsNotesFromSinglePage() {
+        mockServer.expect(requestTo(BASE_URL
+                        + "/projects/10/merge_requests/5/notes?per_page=100&page=1"))
+                .andExpect(method(GET))
+                .andExpect(header("PRIVATE-TOKEN", "test-gitlab-token-0123456789012345"))
+                .andRespond(withSuccess("""
+                        [{"id": 1, "body": "first", "author": {"id": 35, "username": "alice", "bot": false}},
+                         {"id": 2, "body": "second", "author": {"id": 42, "username": "bot-1", "bot": true}}]
+                        """, MediaType.APPLICATION_JSON));
+
+
+        Optional<List<GitLabClient.MergedNote>> notes = client.listMergedNotes(10L, 5L);
+
+        assertThat(notes).isPresent();
+        assertThat(notes.get()).hasSize(2);
+        assertThat(notes.get().get(0).id()).isEqualTo(1L);
+        assertThat(notes.get().get(0).author().username()).isEqualTo("alice");
+        assertThat(notes.get().get(0).author().bot()).isFalse();
+        assertThat(notes.get().get(1).author().bot()).isTrue();
+        mockServer.verify();
+    }
+
+    @Test
+    void listMergedNotesPaginatesAcrossMultiplePages() {
+        mockServer.expect(requestTo(BASE_URL
+                        + "/projects/10/merge_requests/5/notes?per_page=100&page=1"))
+                .andRespond(withSuccess("""
+                        [{"id": 1, "body": "note-1", "author": {"id": 35, "username": "alice", "bot": false}}]
+                        """, MediaType.APPLICATION_JSON).header("X-Next-Page", "2"));
+        mockServer.expect(requestTo(BASE_URL
+                        + "/projects/10/merge_requests/5/notes?per_page=100&page=2"))
+                .andRespond(withSuccess("""
+                        [{"id": 2, "body": "note-2", "author": {"id": 42, "username": "bob", "bot": false}}]
+                        """, MediaType.APPLICATION_JSON));
+
+
+        Optional<List<GitLabClient.MergedNote>> notes = client.listMergedNotes(10L, 5L);
+
+        assertThat(notes).isPresent();
+        assertThat(notes.get()).hasSize(2);
+        assertThat(notes.get().get(0).id()).isEqualTo(1L);
+        assertThat(notes.get().get(1).id()).isEqualTo(2L);
+        mockServer.verify(); // three requests: pages 1, 2, 3 (empty)
+    }
+
+    @Test
+    void listMergedNotesReturnsEmptyOnServerError() {
+        mockServer.expect(requestTo(BASE_URL
+                        + "/projects/10/merge_requests/5/notes?per_page=100&page=1"))
+                .andRespond(withServerError());
+
+        Optional<List<GitLabClient.MergedNote>> notes = client.listMergedNotes(10L, 5L);
+
+        assertThat(notes).isEmpty();
+        mockServer.verify();
+    }
+
+    @Test
+    void listMergedNotesNeverThrowsOnFailure() {
+        mockServer.expect(requestTo(BASE_URL
+                        + "/projects/10/merge_requests/5/notes?per_page=100&page=1"))
+                .andRespond(request -> {
+                    throw new java.io.IOException("connection refused");
+                });
+
+        Optional<List<GitLabClient.MergedNote>> notes = client.listMergedNotes(10L, 5L);
+
+        assertThat(notes).isEmpty();
+        mockServer.verify();
+    }
+
+    @Test
+    void listMergedNotesEmptyPageReturnsPresentEmptyList() {
+        mockServer.expect(requestTo(BASE_URL
+                        + "/projects/10/merge_requests/5/notes?per_page=100&page=1"))
+                .andRespond(withSuccess("[]", MediaType.APPLICATION_JSON));
+
+        Optional<List<GitLabClient.MergedNote>> notes = client.listMergedNotes(10L, 5L);
+
+        assertThat(notes).isPresent();
+        assertThat(notes.get()).isEmpty();
+    }
+
+    @Test
+    void listMergedNotesBoundedScanDoesNotClaimCompleteHistory() {
+        // Each page returns exactly 20 items, so 11 pages would be needed to reach 201.
+        // Verify that only 10 pages are requested and page 10 is the last one fetched.
+        for (int page = 1; page <= new GatewayProperties().getGitlab().getDiff().getMaxPages(); page++) {
+            final int p = page;
+            mockServer.expect(requestTo(BASE_URL
+                            + "/projects/10/merge_requests/5/notes?per_page=100&page=" + page))
+                    .andRespond(withSuccess("""
+                            [{"id": %d, "body": "note-%d", "author": {"id": 1, "username": "a", "bot": false}}]
+                            """.formatted(p, p), MediaType.APPLICATION_JSON).header("X-Next-Page", Integer.toString(p + 1)));
+        }
+
+        Optional<List<GitLabClient.MergedNote>> notes = client.listMergedNotes(10L, 5L);
+
+        assertThat(notes).isEmpty(); // A bounded scan cannot prove absence.
+        mockServer.verify(); // exactly 10 pages requested
+    }
+
+    @Test
+    void noteCreationPropagatesRateLimitForDurableRetry() {
+        mockServer.expect(requestTo(BASE_URL + "/projects/10/merge_requests/5/notes"))
+                .andRespond(withTooManyRequests().header("Retry-After", "120"));
+        assertThatThrownBy(() -> client.createMergedNote(10L, 5L, "body"))
+                .isInstanceOf(NotificationRateLimitedException.class);
+        mockServer.verify();
+    }
+
+    @Test
+    void historyRateLimitIsNotMistakenForEmptyHistory() {
+        mockServer.expect(requestTo(BASE_URL + "/projects/10/merge_requests/5/notes?per_page=100&page=1"))
+                .andRespond(withTooManyRequests().header("Retry-After", "120"));
+        assertThatThrownBy(() -> client.listMergedNotes(10L, 5L))
+                .isInstanceOf(NotificationRateLimitedException.class);
+        mockServer.verify();
+    }
+
+    @Test
+    void invalidNoteIdMakesHistoryUnusable() {
+        mockServer.expect(requestTo(BASE_URL + "/projects/10/merge_requests/5/notes?per_page=100&page=1"))
+                .andRespond(withSuccess("[{\"id\":0,\"body\":\"marker\"}]", MediaType.APPLICATION_JSON));
+        assertThat(client.listMergedNotes(10L, 5L)).isEmpty();
+        mockServer.verify();
+    }
+
+    @Test
+    void nextLinkTriggersTrustedOriginPaginationWithoutFollowingItsUrl() {
+        mockServer.expect(requestTo(BASE_URL + "/projects/10/merge_requests/5/notes?per_page=100&page=1"))
+                .andRespond(withSuccess("[]", MediaType.APPLICATION_JSON)
+                        .header("Link", "<https://untrusted.invalid/notes?page=2>; rel=\"next\""));
+        mockServer.expect(requestTo(BASE_URL + "/projects/10/merge_requests/5/notes?per_page=100&page=2"))
+                .andRespond(withSuccess("[]", MediaType.APPLICATION_JSON));
+        assertThat(client.listMergedNotes(10L, 5L)).contains(List.of());
+        mockServer.verify();
     }
 }

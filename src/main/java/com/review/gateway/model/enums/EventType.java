@@ -20,5 +20,7 @@ public enum EventType {
     /** Prompt Manager (V3, PMR-11): a 404 on an explicitly-configured override path. */
     PROMPT_SECTION_MISSING,
     /** Prompt Manager (V3, PMR-09): claim-time fail-closed -- mode=REPO but zero CORPORATE_* rows found. */
-    PROMPT_SECTIONS_MISSING
+    PROMPT_SECTIONS_MISSING,
+    /** A project-owned prompt bundle was selected. Event details contain only the included section kinds. */
+    PROMPT_SOURCE_OVERRIDE
 }

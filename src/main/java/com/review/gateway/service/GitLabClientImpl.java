@@ -59,6 +59,7 @@ public class GitLabClientImpl implements GitLabClient {
     private static final Logger log = LoggerFactory.getLogger(GitLabClientImpl.class);
     private static final String DISCUSSIONS_PATH = "/projects/{projectId}/merge_requests/{mergeRequestIid}/discussions";
     private static final String MERGE_REQUEST_PATH = "/projects/{projectId}/merge_requests/{mergeRequestIid}";
+    private static final String BRANCH_PATH = "/projects/{projectRef}/repository/branches/{branch}";
     private static final String COMMITS_PATH = "/projects/{projectRef}/repository/commits/{ref}";
     private static final String RAW_FILE_PATH = "/projects/{projectRef}/repository/files/{filePath}/raw?ref={commitSha}";
     private static final String PROJECT_PATH = "/projects/{projectRef}";
@@ -257,18 +258,7 @@ public class GitLabClientImpl implements GitLabClient {
         }
     }
 
-    /**
-     * F-PM-06/PMR-25: {@code default_branch} is GitLab-repo-controlled (project-maintainer, not
-     * MR-author, but still external input), same class of value as the MR target-branch name PMR-25
-     * already required sanitization for. Sanitized here, once, at the single point this value first
-     * enters the process (grep-verified: {@code resolveDefaultBranch} is the only caller of the GitLab
-     * project-lookup endpoint) -- before it is ever persisted ({@code source_ref}), rendered into a
-     * {@code toString()}, or used to key the subsequent commit-SHA/file-fetch calls. Same {@link
-     * TextSanitizer} entry point section text uses, not a second implementation of the same stripping
-     * logic (Cc/Cf/Zl/Zp, length-capped) -- {@link TextSanitizer#sanitizePath} rather than {@link
-     * TextSanitizer#sanitizeSectionText} because a branch name, like a file path, has no legitimate
-     * newline.
-     */
+    /** Reject names that cannot be stored safely without changing the branch being read. */
     @Override
     public String resolveDefaultBranch(String projectRef) {
         try {
@@ -279,17 +269,36 @@ public class GitLabClientImpl implements GitLabClient {
             if (response == null || response.defaultBranch() == null || response.defaultBranch().isBlank()) {
                 throw new PromptSourceUnavailableException("GitLab project lookup returned no default_branch");
             }
-            String sanitized = textSanitizer.sanitizePath(response.defaultBranch(), MAX_DEFAULT_BRANCH_LENGTH);
-            if (sanitized == null) {
-                // Nothing publishable survived sanitization (e.g. a branch name made entirely of
-                // control/format characters) -- treat exactly like "no default_branch returned" above.
-                throw new PromptSourceUnavailableException(
-                        "GitLab project lookup returned a default_branch with no publishable content");
+            String branch = response.defaultBranch();
+            if (!branch.equals(textSanitizer.sanitizePath(branch, MAX_DEFAULT_BRANCH_LENGTH))) {
+                throw new PromptSourceUnavailableException("GitLab returned an invalid default branch name");
             }
-            return sanitized;
+            return branch;
         } catch (RestClientException failure) {
             log.warn("GitLab default-branch resolution failed: {}", failure.getClass().getSimpleName());
             throw new PromptSourceUnavailableException("Failed to resolve default branch for prompt source", failure);
+        }
+    }
+
+    @Override
+    public String resolveDefaultBranchCommitSha(String projectRef, String branch) {
+        try {
+            BranchResponse response = gitLabPromptRestClient.get()
+                    .uri(BRANCH_PATH, projectRef, branch)
+                    .retrieve()
+                    .body(BranchResponse.class);
+            if (response == null || !Boolean.TRUE.equals(response.defaultBranch()) || response.commit() == null) {
+                throw new PromptSourceUnavailableException("GitLab could not confirm the default branch");
+            }
+            String sha = normalizeCommitSha(response.commit().id());
+            if (sha == null) {
+                throw new PromptSourceUnavailableException("GitLab returned an invalid default branch commit");
+            }
+            return sha;
+        } catch (RestClientException failure) {
+            log.warn("GitLab default branch commit lookup failed: {}", failure.getClass().getSimpleName());
+            throw new PromptSourceUnavailableException("Failed to resolve default branch commit for prompt source",
+                    failure);
         }
     }
 
@@ -603,6 +612,129 @@ public class GitLabClientImpl implements GitLabClient {
         return List.copyOf(results);
     }
 
+    // ---- B2: Project ID resolution, MR notes (Prompt Model Layers v2) ----
+
+    @Override
+    public Long resolveProjectId(String projectRef) {
+        if (PromptConfigValidator.validateProjectRef(projectRef) != null) {
+            throw new com.review.gateway.exception.PromptConfigInvalidException("Invalid project reference");
+        }
+        try {
+            return gitLabPromptRestClient.get().uri(PROJECT_PATH, projectRef)
+                    .exchange((request, response) -> {
+                        if (!response.getStatusCode().is2xxSuccessful()) {
+                            throw new PromptSourceUnavailableException("GitLab project lookup failed");
+                        }
+                        var json = diffObjectMapper.readTree(readBoundedBody(response));
+                        if (!json.path("id").isIntegralNumber() || !json.path("id").canConvertToLong()
+                                || json.path("id").asLong() <= 0) {
+                            throw new PromptSourceUnavailableException("GitLab project lookup returned invalid id");
+                        }
+                        return json.path("id").asLong();
+                    });
+        } catch (RestClientException failure) {
+            throw new PromptSourceUnavailableException("GitLab project lookup failed", failure);
+        }
+    }
+
+    @Override
+    public Optional<Long> currentWriteUserId() {
+        try {
+            return gitLabRestClient.get().uri("/user").exchange((request, response) -> {
+                if (response.getStatusCode().value() == 429) throw new NotificationRateLimitedException(parseRetryAfter(response.getHeaders()));
+                        if (!response.getStatusCode().is2xxSuccessful()) return Optional.empty();
+                var json = diffObjectMapper.readTree(readBoundedBody(response));
+                return json.path("id").canConvertToLong() && json.path("id").asLong() > 0
+                        ? Optional.of(json.path("id").asLong()) : Optional.empty();
+            });
+        } catch (NotificationRateLimitedException rateLimited) { throw rateLimited;
+        } catch (RateLimitedSignal rateLimited) { throw new NotificationRateLimitedException(rateLimited.retryAfterSeconds);
+        } catch (RuntimeException failure) { return Optional.empty(); }
+    }
+
+    @Override
+    public Optional<String> fetchNotificationHead(Long projectId, Long mergeRequestId) {
+        try {
+            return gitLabRestClient.get().uri(MERGE_REQUEST_PATH, projectId, mergeRequestId)
+                    .exchange((request, response) -> {
+                        if (response.getStatusCode().value() == 429) throw new NotificationRateLimitedException(parseRetryAfter(response.getHeaders()));
+                        if (!response.getStatusCode().is2xxSuccessful()) return Optional.empty();
+                        var json = diffObjectMapper.readTree(readBoundedBody(response));
+                        if (json.path("iid").asLong(-1) != mergeRequestId
+                                || json.path("project_id").asLong(-1) != projectId) return Optional.empty();
+                        String sha = json.path("sha").asText("");
+                        String state = json.path("state").asText();
+                        if (java.util.Set.of("closed", "merged", "locked").contains(state)) return Optional.of("closed");
+                        if (!"opened".equals(state)) return Optional.empty();
+                        return SHA_PATTERN.matcher(sha).matches() ? Optional.of(sha) : Optional.empty();
+                    });
+        } catch (NotificationRateLimitedException rateLimited) { throw rateLimited;
+        } catch (RateLimitedSignal rateLimited) { throw new NotificationRateLimitedException(rateLimited.retryAfterSeconds);
+        } catch (RuntimeException failure) { return Optional.empty(); }
+    }
+
+    @Override
+    public Optional<Long> createMergedNote(Long projectId, Long mergeRequestId, String body) {
+        try {
+            return gitLabRestClient.post().uri(NOTES_PATH, projectId, mergeRequestId)
+                    .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                    .body(java.util.Map.of("body", body))
+                    .exchange((request, response) -> {
+                        if (response.getStatusCode().value() == 429) {
+                            throw new NotificationRateLimitedException(parseRetryAfter(response.getHeaders()));
+                        }
+                        if (!response.getStatusCode().is2xxSuccessful()) return Optional.empty();
+                        var json = diffObjectMapper.readTree(readBoundedBody(response));
+                        return json.path("id").canConvertToLong() && json.path("id").asLong() > 0
+                                ? Optional.of(json.path("id").asLong()) : Optional.empty();
+                    });
+        } catch (NotificationRateLimitedException rateLimited) { throw rateLimited;
+        } catch (RateLimitedSignal rateLimited) { throw new NotificationRateLimitedException(rateLimited.retryAfterSeconds);
+        } catch (RuntimeException failure) { return Optional.empty(); }
+    }
+
+    @Override
+    public Optional<List<MergedNote>> listMergedNotes(Long projectId, Long mergeRequestId) {
+        try {
+            List<MergedNote> notes = new ArrayList<>();
+            long characters = 0;
+            java.time.Instant deadline = java.time.Instant.now().plus(properties.getNotification().getLeaseDuration().dividedBy(2));
+            for (int page = 1; page <= properties.getGitlab().getDiff().getMaxPages(); page++) {
+                if (java.time.Instant.now().isAfter(deadline)) return Optional.empty();
+                int currentPage = page;
+                PageResult<NoteApiResponseV2> result = gitLabRestClient.get()
+                        .uri(builder -> builder.path(NOTES_PATH).queryParam("per_page", 100)
+                                .queryParam("page", currentPage).build(projectId, mergeRequestId))
+                        .exchange((request, response) -> {
+                            var parsed = fetchPage(response, NoteApiResponseV2.class);
+                            String link = response.getHeaders().getFirst("Link");
+                            boolean linkNext = link != null && link.matches("(?s).*rel=\"?next\"?.*");
+                            boolean unspecifiedFullPage = response.getHeaders().getFirst("X-Next-Page") == null
+                                    && parsed.items().size() >= 100;
+                            return new PageResult<>(parsed.items(), parsed.hasNext() || linkNext || unspecifiedFullPage);
+                        });
+                for (var item : result.items()) {
+                    if (item.id() == null || item.id() <= 0) return Optional.empty();
+                    characters += item.body() == null ? 0 : item.body().length();
+                    if (characters > properties.getGitlab().getDiff().getMaxResponseBytes()) return Optional.empty();
+                    notes.add(new MergedNote(item.id(), item.body(), toMergedNoteAuthor(item.author())));
+                }
+                if (!result.hasNext()) return Optional.of(List.copyOf(notes));
+            }
+            // A truncated scan cannot prove the notification is absent.
+            return Optional.empty();
+        } catch (NotificationRateLimitedException rateLimited) { throw rateLimited;
+        } catch (RateLimitedSignal rateLimited) { throw new NotificationRateLimitedException(rateLimited.retryAfterSeconds);
+        } catch (RuntimeException failure) { return Optional.empty(); }
+    }
+
+    private Author toMergedNoteAuthor(NoteAuthorApi author) {
+        if (author == null) {
+            return null;
+        }
+        return new Author(author.id(), author.username(), author.bot());
+    }
+
     private <T> PageResult<T> fetchPage(org.springframework.http.client.ClientHttpResponse response, Class<T> elementType)
             throws IOException {
         HttpStatusCode status = response.getStatusCode();
@@ -768,12 +900,25 @@ public class GitLabClientImpl implements GitLabClient {
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
-    private record NoteApiResponse(NoteAuthorApi author, String body) {
+    private record NoteApiResponse(NoteAuthorBriefApi author, String body) {
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
-    private record NoteAuthorApi(Long id) {
+    private record NoteAuthorBriefApi(Long id) {
     }
+
+    // ---- B2: Project ID resolution, MR notes (Prompt Model Layers v2) ----
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    private record ProjectIdResponse(Long id) {}
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    private record NoteApiResponseV2(Long id, String body, NoteAuthorApi author) {}
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    private record NoteAuthorApi(Long id, String username, boolean bot) {}
+
+    // ---- Prompt Manager (V3, gitLabPromptRestClient, architecture §7) ----
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     private record MergeRequestListItemApiResponse(@JsonProperty("project_id") Long projectId, Long iid, String sha) {
@@ -812,6 +957,10 @@ public class GitLabClientImpl implements GitLabClient {
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     private record CommitResponse(String id) {
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    private record BranchResponse(@JsonProperty("default") Boolean defaultBranch, CommitResponse commit) {
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
